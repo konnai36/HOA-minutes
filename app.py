@@ -6,7 +6,9 @@ import os
 import secrets
 import sqlite3
 import time
-from datetime import date, datetime, time as clock
+from calendar import Calendar
+from datetime import date, datetime, timedelta, time as clock
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from uuid import uuid4
@@ -18,7 +20,9 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import UploadFile
 from dictionary_engine import (save_active, learn_member, learn_explicit, confirm_from_official,
                                export_csv, parse_csv, remove_active, clean_term)
-from groups import KINDS, ORG_TYPES, PARENTS, display_cost, paths, settings, write_group, ensure_group
+from exchange_rate import SOURCE_PAGE, effective_rate
+from meeting_dashboard import audio_info, group_tree, load_meetings, meeting_stages, size_label
+from groups import COLORS, KINDS, ORG_TYPES, PARENTS, display_cost, paths, settings, write_group, ensure_group
 from core import (DATA, MAX_AUDIO, STATES, BUSY, bootstrap, db, digest, check_password,
                   hash_password, add_audit, current_version, save_version, queue, extract_document)
 
@@ -74,9 +78,9 @@ def auth(req,admin=False):
         raise HTTPException(403,"管理者権限が必要です")
     return dict(user)
 
-async def form(req,admin=False):
+async def form(req,admin=False,personal=False):
     user=auth(req,admin)
-    if user["read_only"] and req.url.path != "/logout":
+    if user["read_only"] and not personal and req.url.path != "/logout":
         raise HTTPException(403,"閲覧専用ユーザーは変更できません。")
     f=await req.form(max_files=1,max_fields=400)
     if not secrets.compare_digest(str(f.get("csrf","")),user["csrf"]):
@@ -116,7 +120,7 @@ def panel(title,body):
     return f'<section class="panel"><div class="sectionhead"><h2>{title}</h2></div>{body}</section>'
 
 def page(title,body,user=None,refresh=False):
-    links=[("/", "会議一覧"),("/new","新規会議"),("/masters","委員会・名簿"),("/knowledge","規約・資料・辞書")]
+    links=[("/", "ダッシュボード"),("/calendar","カレンダー"),("/new","新規会議"),("/masters","委員会・名簿"),("/knowledge","規約・資料・辞書")]
     if user and user["role"]=="admin":
         links.extend((("/groups","グループ・会議タイプ"),("/users","ユーザー管理"),("/settings","全体設定")))
     if user and user["read_only"]:
@@ -124,7 +128,7 @@ def page(title,body,user=None,refresh=False):
     with db() as c:
         config=settings(c)
     if config["language"]=="en":
-        labels={"/":"Meetings","/new":"New meeting","/masters":"Committees and members",
+        labels={"/":"Dashboard","/calendar":"Calendar","/new":"New meeting","/masters":"Committees and members",
                 "/knowledge":"Documents and dictionary","/groups":"Groups and meeting types",
                 "/users":"Users","/settings":"Settings"}
         links=[(path,labels[path]) for path,label in links]
@@ -207,36 +211,283 @@ async def logout(req:Request):
     r=redirect("/login"); r.delete_cookie(COOKIE,secure=SECURE,httponly=True,samesite="strict")
     return r
 
-@app.get("/")
-def home(req:Request):
-    u=auth(req)
+DASHBOARD_FILTERS = ('group','q','status','type','favorites','sort','view','month')
+SORT_LABELS = [('recent','開催日が新しい順'),('oldest','開催日が古い順'),('updated','更新が新しい順'),
+               ('cost','費用が高い順'),('audio','容量が大きい順'),('title','会議名順')]
+STAGE_NAMES = ('文字起こし','議事録作成','修正','確定提出','MCP')
+STAGE_LABELS = {'done':'完了','skipped':'省略','pending':'未完了','queued':'処理待ち',
+                'processing':'処理中','failed':'失敗','unavailable':'未連携'}
+
+
+def dashboard_filters(req):
+    return {name: value for name in DASHBOARD_FILTERS
+            if (value := req.query_params.get(name,'').strip()[:120])}
+
+
+def dashboard_url(filters, **changes):
+    params={**filters,**changes}
+    query=urlencode({name:value for name,value in params.items() if value})
+    return '/?'+query if query else '/'
+
+
+def favorite_button(u, row, filters=None):
+    url=f'/meeting/{row["id"]}/favorite'
+    action='remove' if row['favorite'] else 'add'
+    label='お気に入りを外す' if row['favorite'] else 'お気に入りに追加'
+    if filters is not None:
+        url+='?'+urlencode({**filters,'from':'dashboard'})
+    pressed='true' if row['favorite'] else 'false'
+    return (f'<form method="post" action="{e(url)}" class="favorite-form">{csrf(u)}'
+            f'<button type="submit" name="action" value="{action}" class="favorite" '
+            f'aria-label="{label}" aria-pressed="{pressed}" title="{label}">'
+            f'{"★" if row["favorite"] else "☆"}</button></form>')
+
+
+@app.post('/meeting/{mid}/favorite')
+async def set_favorite(mid: int, req: Request):
+    u,f=await form(req,personal=True)
+    action=val(f,'action')
+    if action not in ('add','remove'):
+        raise HTTPException(400,'お気に入りの操作を確認してください。')
     with db() as c:
-        meetings=c.execute("SELECT m.*,c.name AS committee FROM meetings m LEFT JOIN committees c ON c.id=m.committee_id ORDER BY date DESC,id DESC").fetchall()
+        get_meeting(c,mid)
+        if action=='add':
+            c.execute('INSERT OR IGNORE INTO meeting_favorites(user_id,meeting_id) VALUES (?,?)',(u['id'],mid))
+        else:
+            c.execute('DELETE FROM meeting_favorites WHERE user_id=? AND meeting_id=?',(u['id'],mid))
+    if req.query_params.get('from')=='dashboard':
+        return redirect(dashboard_url(dashboard_filters(req))+f'#meeting-{mid}')
+    return redirect(f'/meeting/{mid}')
+
+
+def stage_meter(row):
+    stages=meeting_stages(row)
+    settled=sum(state in ('done','skipped') for state in stages)
+    parts=[]
+    for name,state in zip(STAGE_NAMES,stages):
+        description=f'{name}：{STAGE_LABELS[state]}'
+        parts.append(f'<li class="step-{state}" title="{e(description)}">'
+                     f'<span>{e(name)}</span><small>{STAGE_LABELS[state]}</small></li>')
+    return (f'<div class="meeting-progress"><p>進捗 <strong>{settled}/{len(stages)} 段階</strong></p>'
+            f'<ol aria-label="進捗">{ "".join(parts) }</ol></div>')
+
+
+def meeting_cost(row, config):
+    if not row['usage_rows']:
+        return '<div class="meeting-cost"><strong>費用記録なし</strong></div>'
+    text_usd=max(0,row['usd']-row['audio_usd'])
+    breakdown=f'文字起こし {display_cost(row["audio_usd"],config)} ／ 議事録 {display_cost(text_usd,config)}'
+    tokens=f'入出力 {row["input_tokens"]:,} / {row["output_tokens"]:,} トークン'
+    per_chars=''
+    if row['text_chars']:
+        rate=display_cost(row['measured_text_usd']*1000/row['text_chars'],config)
+        suffix='（文字数記録分）' if row['old_text_rows'] else ''
+        per_chars=f'<small>処理文字数 {row["text_chars"]:,} 字 · 1,000字あたり {rate}{suffix}</small>'
+    elif row['old_text_rows']:
+        per_chars='<small>旧処理の文字数記録なし</small>'
+    return (f'<div class="meeting-cost"><strong>推定 {display_cost(row["usd"],config)}</strong>'
+            f'<small>{breakdown}</small><small>{tokens}</small>{per_chars}</div>')
+
+
+def exchange_caption(config):
+    rate=effective_rate(config)
+    if config.get('fx_mode')=='auto' and config.get('ecb_date'):
+        return (f'1 USD = ¥{rate:,.2f} · <a href="{SOURCE_PAGE}" target="_blank" rel="noopener noreferrer">'
+                f'ECB 参照レート</a>（{e(config["ecb_date"])}公表）')
+    if config.get('fx_mode')=='auto':
+        return f'1 USD = ¥{rate:,.2f} · 公表値の取得待ち（設定レート）'
+    return f'1 USD = ¥{rate:,.2f} · 設定レート'
+
+
+def dashboard_card(u,row,config,filters,show_path=False):
+    mid=row['id']
+    url=f'/meeting/{mid}'
+    name,size=row['audio_info']
+    audio=f'<span class="muted">音声なし</span>'
+    if size is not None:
+        audio=f'<a href="{url}/audio" title="{e(name)}">{e(name)}</a> <small>{size_label(size)}</small>'
+        if row['duration']:
+            audio+=f'<small>{row["duration"]/60:,.1f} 分</small>'
+    elif name:
+        audio=f'<span class="muted">{e(name)} · ファイルなし</span>'
+    links=[]
+    if row['transcript_chars']:
+        links.append(f'<a href="{url}/transcript">文字起こし</a>')
+    if vid:=row['version_id']:
+        links.extend((f'<a href="/version/{vid}/md">Markdown</a>',f'<a href="/version/{vid}/docx">Word</a>'))
+    path=f'<small>{e(row["hierarchy_path"])}</small>' if show_path else ''
+    minutes_label='正式版' if row['official'] and row['status']=='submitted' else '議事録'
+    sizes=(f'<small>原文 {row["transcript_chars"]:,} 字 · {minutes_label} {row["minutes_chars"] or 0:,} 字</small>'
+           if row['transcript_chars'] or row['minutes_chars'] else '')
+    return (f'<article class="dashboard-meeting theme-{e(row["theme"])}" id="meeting-{mid}">'
+            f'<div class="meeting-card-head"><div><a class="meetinglink" href="{url}">{e(row["title"])}</a>'
+            f'{path}<small>{e(row["date"])} {e(row["start"])} {e(row["meeting_type"] or "")}</small></div>'
+            f'<div class="meeting-card-actions">{badge(row["status"])}{favorite_button(u,row,filters)}</div></div>'
+            f'{stage_meter(row)}<div class="meeting-card-foot"><div class="meeting-files">{audio}{sizes}'
+            f'<div class="meeting-links">{ " ".join(links) }</div></div>{meeting_cost(row,config)}</div></article>')
+
+
+def render_group_tree(u,meetings,hierarchy,config,filters):
+    by_group,children,totals=group_tree(meetings,hierarchy,int(config['default_association']))
+    cards=lambda rows: ''.join(dashboard_card(u,row,config,filters) for row in rows)
+    def branches(parent=None):
+        result=[]
+        for gid in children[parent]:
+            group=hierarchy[gid]
+            is_open=' open' if group['kind'] in ('federation','association') else ''
+            branch_cards=cards(by_group[gid])
+            if branch_cards and group['kind']!='term':
+                branch_cards='<details class="unassigned"><summary>期未設定</summary>'+branch_cards+'</details>'
+            result.append(f'<details class="group-branch theme-{e(group["theme"])}" data-group="{gid}"{is_open}>'
+                          f'<summary><span class="theme-dot"></span> {e(group["name"])} '
+                          f'<span class="muted">{totals[gid]}件</span></summary>{branches(gid)}{branch_cards}</details>')
+        return ''.join(result)
+    return ('<div class="tree-actions" hidden><button type="button" class="secondary" data-tree="open">すべて展開</button>'
+            '<button type="button" class="secondary" data-tree="close">すべて折りたたむ</button></div>'
+            f'<div id="meeting-tree">{branches()}</div><script src="/static/meeting-dashboard.js" defer></script>')
+
+
+def calendar_month(raw):
+    if raw:
+        try:
+            parsed=date.fromisoformat(raw+'-01')
+            if 1901<=parsed.year<=9998:
+                return parsed
+        except ValueError:
+            pass
+    return datetime.now(ZoneInfo(os.getenv('HOA_TIMEZONE','Asia/Tokyo'))).date().replace(day=1)
+
+
+def render_calendar(meetings, month, filters):
+    before=(month-timedelta(days=1)).replace(day=1)
+    after=(month+timedelta(days=32)).replace(day=1)
+    by_day={}
+    for row in sorted(meetings,key=lambda r:(r['start'] or '24:00',r['title'])):
+        by_day.setdefault(row['date'],[]).append(row)
+    today=datetime.now(ZoneInfo(os.getenv('HOA_TIMEZONE','Asia/Tokyo'))).date()
+    names=('日','月','火','水','木','金','土')
+    weeks=[]
+    for week in Calendar(firstweekday=6).monthdatescalendar(month.year,month.month):
+        cells=[]
+        for day in week:
+            events=[]
+            for row in by_day.get(day.isoformat(),[]):
+                begin=f'{e(row["start"])}　' if row['start'] else ''
+                star='★ ' if row['favorite'] else ''
+                events.append(f'<li><a class="calendar-event theme-{e(row["theme"])}" '
+                              f'href="/meeting/{row["id"]}" title="{e(row["hierarchy_path"])}">'
+                              f'{star}{begin}{e(row["title"])}</a></li>')
+            day_class='calendar-outside' if day.month!=month.month else ''
+            day_class+=' calendar-today' if day==today else ''
+            current=' aria-current="date"' if day==today else ''
+            cells.append(f'<td class="{day_class}"><time datetime="{day.isoformat()}"{current}>{day.day}</time>'
+                         f'<ul>{"".join(events)}</ul></td>')
+        weeks.append('<tr>'+''.join(cells)+'</tr>')
+    controls=[]
+    for label,value in (('← 前月',before),('今月',today),('翌月 →',after)):
+        controls.append(f'<a class="secondary" href="{e(dashboard_url(filters,view="calendar",month=value.strftime("%Y-%m")))}">{label}</a>')
+    head=''.join(f'<th scope="col">{name}</th>' for name in names)
+    categories=sorted({(row['organization'],row['theme']) for row in meetings if row['organization']})
+    legend=''.join(f'<li><span class="theme-dot theme-{e(theme)}"></span> {e(name)}</li>'
+                   for name,theme in categories)
+    return (f'<div class="calendar-head"><h2>{month.year}年{month.month}月</h2><div class="actions">'
+            f'{"".join(controls)}</div></div><div class="tablewrap calendar-wrap"><table class="monthly-calendar" '
+            f'aria-label="{month.year}年{month.month}月の会議"><thead><tr>{head}</tr></thead>'
+            f'<tbody>{"".join(weeks)}</tbody></table></div><ul class="calendar-legend">{legend}</ul>')
+
+
+@app.get("/")
+@app.get("/calendar")
+def home(req: Request):
+    u=auth(req)
+    filters=dashboard_filters(req)
+    if req.url.path=='/calendar':
+        filters['view']='calendar'
+    with db() as c:
         config=settings(c)
         hierarchy=paths(c)
-        costs=c.execute("SELECT COALESCE(SUM(usd),0) FROM usage").fetchone()[0]
-    selected=req.query_params.get('group','')
-    if selected and not selected.isdecimal():
+        meetings=[dict(row) for row in load_meetings(c,u['id'])]
+        types=list(c.execute('SELECT name FROM meeting_types ORDER BY name'))
+    month=calendar_month(filters.get('month',''))
+    view=filters.get('view','tree')
+    if view not in ('tree','list','calendar'):
+        raise HTTPException(400,'表示形式を選択してください。')
+    selected=filters.get('group')
+    if selected and (not selected.isdecimal() or int(selected) not in hierarchy):
         raise HTTPException(400,'グループを選択してください。')
-    if selected and int(selected) not in hierarchy:
-        raise HTTPException(404,'グループが見つかりません。')
+    eligible=set(hierarchy)
     if selected:
-        descendants={int(selected)}
-        while children:=(set(row['id'] for row in hierarchy.values() if row['parent_id'] in descendants)-descendants):
-            descendants.update(children)
-        meetings=[meeting for meeting in meetings if meeting['group_id'] in descendants]
-    stats=[("登録会議",len(meetings)),("処理中・待機",sum(m["status"] in BUSY for m in meetings)),("確認・編集",sum(m["status"]=="review" for m in meetings)),("正式版",sum(m["status"]=="submitted" for m in meetings))]
-    body='<div class="stats">'+''.join(f'<div class="stat"><span>{l}</span><strong>{n}</strong></div>' for l,n in stats)+'</div>'
-    group_filter=select_field('グループ','group',sorted(((row['id'],row['path']) for row in hierarchy.values()),
-                                                       key=lambda row:row[1]),selected,'すべて')
-    rows=[[f'<a class="meetinglink" href="/meeting/{m["id"]}">{e(m["title"])}</a><small>{e(hierarchy.get(m["group_id"],{}).get("path") or m["committee"] or "その他")}</small>',e(m["date"]),badge(m["status"]),f'<a href="/meeting/{m["id"]}">開く →</a>'] for m in meetings]
-    title='会議一覧'
+        eligible={int(selected)}
+        while children:={row['id'] for row in hierarchy.values() if row['parent_id'] in eligible}-eligible:
+            eligible.update(children)
+    visible=[]
+    for row in meetings:
+        group=row['group_id'] or row['roster_group'] or int(config['default_association'])
+        row['hierarchy_path']=hierarchy[group]['path']
+        row['theme']=hierarchy[group]['theme']
+        row['organization']=hierarchy[group]['organization']
+        if (group not in eligible
+            or filters.get('q','').casefold() not in (row['title']+' '+row['hierarchy_path']).casefold()
+            or (filters.get('status') and row['status']!=filters['status'])
+            or (filters.get('type') and row['meeting_type']!=filters['type'])
+            or (filters.get('favorites')=='1' and not row['favorite'])):
+            continue
+        if view!='calendar':
+            row['audio_info']=audio_info(row,DATA)
+        visible.append(row)
+    if view=='calendar':
+        visible=[row for row in visible if row['date'].startswith(month.strftime('%Y-%m'))]
+    sort=filters.get('sort','recent')
+    sorters={'recent':lambda row:(row['date'],row['start'],row['id']),
+             'oldest':lambda row:(row['date'],row['start'],row['id']),
+             'updated':lambda row:(row['updated'],row['id']),
+             'cost':lambda row:(row['usd'],row['date'],row['id']),
+             'audio':lambda row:(row['audio_info'][1] or 0,row['date'],row['id']),
+             'title':lambda row:(row['title'],row['date'],row['id'])}
+    if view!='calendar':
+        visible.sort(key=sorters.get(sort,sorters['recent']),reverse=sort not in ('oldest','title'))
+    totals=[('表示中の会議',len(visible)),('処理中・待機',sum(row['status'] in BUSY for row in visible)),
+            ('確定提出',sum(row['status']=='submitted' for row in visible)),
+            ('推定API費用',display_cost(sum(row['usd'] for row in visible),config))]
+    stats='<div class="stats">'+''.join(f'<div class="stat"><span>{label}</span><strong>{value}</strong></div>'
+                                      for label,value in totals)+'</div>'
+    mode_links=''.join(f'<a class="{"primary" if view==mode else "secondary"}" '
+                       f'href="{e(dashboard_url(filters,view=mode))}">{label}</a>'
+                       for mode,label in (('tree','階層'),('list','一覧'),('calendar','月間カレンダー')))
     if not u['read_only']:
-        title+=' <a class="primary" href="/new">＋ 新規会議</a>'
-    body+=panel(title,'<form method="get" action="/">'+group_filter+button('絞り込む','secondary')+'</form>'+
-                table(["会議名","開催日","状態",""],rows))
-    body+=f'<p class="muted">記録済みAPI推定費用（全体）: {display_cost(costs,config)}（失敗課金・外部処理費用を除く）</p>'
-    return page("会議管理",body,u,any(m["status"] in BUSY for m in meetings))
+        mode_links+='<a class="primary new-meeting" href="/new">＋ 新規会議</a>'
+    fields=field('会議名・グループ','q',filters.get('q',''),typ='search')
+    options=sorted(((row['id'],row['path']) for row in hierarchy.values()),key=lambda row:row[1])
+    fields+=select_field('グループ','group',options,selected,'すべて')
+    fields+=select_field('状態','status',STATES.items(),filters.get('status'),'すべて')
+    fields+=select_field('会議タイプ','type',[(name,name) for (name,) in types],filters.get('type'),'すべて')
+    current_month=month.strftime('%Y-%m')
+    if view=='calendar':
+        fields+=field('表示する月','month',current_month,typ='month')
+    else:
+        fields+=select_field('並べ替え','sort',SORT_LABELS,sort)
+        fields+=f'<input type="hidden" name="month" value="{current_month}">'
+    checked=' checked' if filters.get('favorites')=='1' else ''
+    fields+=f'<label class="check"><input type="checkbox" name="favorites" value="1"{checked}>お気に入りのみ</label>'
+    filter_bar=(f'<form method="get" action="/" class="stack dashboard-filters">'
+                f'<input type="hidden" name="view" value="{view}">'
+                f'{fields}'
+                f'<div class="actions">{button("適用","secondary")}'
+                f'<a href="{e(dashboard_url({},view=view,month=current_month))}">絞り込みを解除</a></div></form>')
+    if view=='calendar':
+        content=render_calendar(visible,month,filters)
+    elif not visible:
+        content='<p class="empty">条件に一致する会議はありません。</p>'
+    elif view=='tree':
+        content=render_group_tree(u,visible,hierarchy,config,filters)
+    else:
+        content=''.join(dashboard_card(u,row,config,filters,True) for row in visible)
+    note=('<p class="muted dashboard-note">費用は推定額です。OpenAIの議事録生成は入出力トークン、'
+          '文字起こしは処理時間で集計します。文字単価は記録済みの費用を処理文字数で割った目安です。</p>'
+          f'<p class="muted dashboard-note">{exchange_caption(config)}</p>')
+    return page('会議ダッシュボード',stats+f'<div class="dashboard-modes actions">{mode_links}</div>'+
+                '<section class="panel dashboard-panel">'+filter_bar+content+note+'</section>',u)
+
 
 @app.get("/new")
 def new_view(req:Request):
@@ -318,6 +569,7 @@ def meeting_view(mid:int,req:Request):
     with db() as c:
         m=get_meeting(c,mid); v=current_version(c,mid)
         config=settings(c)
+        dashboard_row=load_meetings(c,u["id"],mid)[0]
         location=paths(c).get(m["group_id"],{}).get("path")
         meeting_type=c.execute("SELECT name FROM meeting_types WHERE id=?", (m["type_id"],)).fetchone()
         placement=meeting_placement(c,m["group_id"],m["type_id"])
@@ -340,10 +592,16 @@ def meeting_view(mid:int,req:Request):
         detail+='<details><summary>出席者・自由メモを編集</summary>'+post(u,url+"/meta",area("出席者","attendees",m["attendees"],3)+area("オブザーバー","observers",m["observers"],2)+area("自由メモ","notes",m["notes"],5)+area("辞書へ追加（1行1語、または 誤表記 → 正式表記）","learn_terms",rows=3)+button("保存","secondary"))+'</details>'
     else:
         detail+=f'<p>出席者: {e(m["attendees"])}</p><p>オブザーバー: {e(m["observers"])}</p>'
+    detail+=favorite_button(u,dashboard_row)+stage_meter(dashboard_row)+meeting_cost(dashboard_row,config)
+    detail+=f'<p class="muted">{exchange_caption(config)}</p>'
     body+=panel(e(m["title"])+" "+badge(m["status"]),detail)
     audio=""
     if m["audio"]:
-        audio+=f'<p>音声登録済み　{m["duration"]/60:.1f} 分（計測済みの場合）</p><audio controls preload="none" src="{url}/audio"></audio>'
+        audio_name,audio_size=audio_info(dashboard_row,DATA)
+        duration=f' ／ {m["duration"]/60:,.1f} 分' if m['duration'] else ''
+        audio+=f'<p>音声登録済み　{e(audio_name)} ／ {size_label(audio_size)}{duration}</p>'
+        if audio_size is not None:
+            audio+=f'<audio controls preload="none" src="{url}/audio"></audio><p><a href="{url}/audio" download>音声を保存</a></p>'
     elif editable and not m["transcript"]:
         audio+=post(u,url+"/audio",'<label>音声ファイル（1会議1ファイル）<input name="audio" type="file" accept="audio/*,.mp4,.m4a" required></label>'+button("音声を登録","secondary"),True)
     if m["transcript"]:
@@ -396,7 +654,9 @@ async def audio_upload(mid:int,req:Request):
         if m["audio"] or m["transcript"]:
             raise HTTPException(409,"音声または原文は登録済みです。")
     try:
-        relative=await save_upload(f.get("audio"),"audio",AUDIO_EXT,MAX_AUDIO)
+        upload=f.get("audio")
+        relative=await save_upload(upload,"audio",AUDIO_EXT,MAX_AUDIO)
+        original=Path((upload.filename or "").replace("\\","/")).name[:200]
     finally:
         await f.close()
     try:
@@ -404,7 +664,7 @@ async def audio_upload(mid:int,req:Request):
             c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid); ensure_edit(m)
             if m["audio"] or m["transcript"]:
                 raise HTTPException(409,"音声または原文は登録済みです。")
-            c.execute("UPDATE meetings SET audio=?,updated=? WHERE id=?",(relative,time.time(),mid))
+            c.execute("UPDATE meetings SET audio=?,audio_name=?,updated=? WHERE id=?",(relative,original,time.time(),mid))
             add_audit(c,u["username"],"audio:upload",mid)
     except Exception:
         (DATA/relative).unlink(missing_ok=True); raise
@@ -418,7 +678,7 @@ def audio_file(mid:int,req:Request):
     path=DATA/m["audio"]
     if not m["audio"] or not path.is_file():
         raise HTTPException(404,"音声がありません。")
-    return FileResponse(path,filename="meeting"+path.suffix,content_disposition_type="inline",media_type={"mp3":"audio/mpeg","wav":"audio/wav","m4a":"audio/mp4","mp4":"video/mp4","flac":"audio/flac","ogg":"audio/ogg","webm":"audio/webm","mpga":"audio/mpeg","mpeg":"audio/mpeg"}.get(path.suffix[1:],"application/octet-stream"))
+    return FileResponse(path,filename=m["audio_name"] or "meeting"+path.suffix,content_disposition_type="inline",media_type={"mp3":"audio/mpeg","wav":"audio/wav","m4a":"audio/mp4","mp4":"video/mp4","flac":"audio/flac","ogg":"audio/ogg","webm":"audio/webm","mpga":"audio/mpeg","mpeg":"audio/mpeg"}.get(path.suffix[1:],"application/octet-stream"))
 
 @app.post("/meeting/{mid}/transcript")
 async def transcript_upload(mid:int,req:Request):
@@ -803,7 +1063,9 @@ def site_settings(req: Request):
     with db() as c:
         config=settings(c)
     fields=select_field('表示通貨','currency',[('JPY','日本円 (JPY)'),('USD','US dollar (USD)')],config['currency'])
-    fields+=field('概算換算レート（1 USD あたりの円）','yen_per_usd',config['yen_per_usd'],required=True)
+    fields+=select_field("換算レート","fx_mode",[("auto","ECB公表値を自動取得"),("manual","手動設定")],config["fx_mode"])
+    fields+=field("手動・予備レート（1 USD あたりの円）","yen_per_usd",config["yen_per_usd"],required=True)
+    fields+=f'<p class="muted">{exchange_caption(config)}</p>'
     fields+=select_field('ナビゲーション・AI議事録の言語','language',
                          [('ja','日本語'),('en','English')],config['language'])
     fields+='<p class="muted">API使用量はUSDで記録し、表示時に設定レートで換算します。</p>'
@@ -815,11 +1077,12 @@ async def update_settings(req: Request):
     u,f=await form(req,True)
     currency,language=val(f,'currency'),val(f,'language')
     rate=float(val(f,'yen_per_usd'))
-    if currency not in ('JPY','USD') or language not in ('ja','en') or not 0<rate<100000:
+    fx_mode=val(f,'fx_mode') or 'auto'
+    if currency not in ('JPY','USD') or language not in ('ja','en') or fx_mode not in ('auto','manual') or not 0<rate<100000:
         raise HTTPException(400,'通貨・言語・換算レートを確認してください。')
     with db() as c:
         c.executemany('UPDATE settings SET value=? WHERE key=?',
-                      [(currency,'currency'),(language,'language'),(str(rate),'yen_per_usd')])
+                      [(currency,'currency'),(language,'language'),(str(rate),'yen_per_usd'),(fx_mode,'fx_mode')])
         add_audit(c,u['username'],'settings:update')
     return redirect('/settings')
 
@@ -834,7 +1097,8 @@ def group_admin(req: Request):
                           key=lambda row:row[1])
     create=(field('名称','name',required=True)+select_field('階層','kind',KINDS.items())+
             select_field('親グループ','parent',parent_options,empty='なし（連合）')+
-            select_field('組織タイプ','org_type',ORG_TYPES.items(),empty='組織の場合に選択'))
+            select_field('組織タイプ','org_type',ORG_TYPES.items(),empty='組織の場合に選択')+
+            select_field('テーマ色（組織）','color',COLORS.items(),'slate'))
     body=panel('グループを追加',post(u,'/groups',create+button('追加')))
     rows=[]
     for row in sorted(hierarchy.values(),key=lambda value:value['path']):
@@ -844,10 +1108,11 @@ def group_admin(req: Request):
             edit+=select_field('親グループ','parent',parents,row['parent_id'])
         if row['kind']=='organization':
             edit+=select_field('組織タイプ','org_type',ORG_TYPES.items(),row['org_type'])
+            edit+=select_field('テーマ色','color',COLORS.items(),row['color'])
         action=f'/groups/{row["id"]}'
         controls='<details><summary>編集</summary>'+post(u,action,edit+button('保存'))+'</details>'
         controls+=post(u,action+'/delete',button('削除','textbutton'))
-        rows.append([e(row['path']),e(KINDS[row['kind']]),e(ORG_TYPES.get(row['org_type'],'')),controls])
+        rows.append([f'<span class="theme-dot theme-{e(row["theme"])}"></span> '+e(row['path']),e(KINDS[row['kind']]),e(ORG_TYPES.get(row['org_type'],'')),controls])
     body+=panel('グループ一覧',table(['所属','階層','組織タイプ','操作'],rows))
     type_rows=[]
     for item in types:
@@ -870,7 +1135,8 @@ async def update_group(req: Request, gid: int | None=None):
         if gid is not None and not old:
             raise HTTPException(404,'グループが見つかりません。')
         kind=old['kind'] if old else val(f,'kind')
-        write_group(c,gid,parent,kind,val(f,'name',200),val(f,'org_type'))
+        write_group(c,gid,parent,kind,val(f,'name',200),val(f,'org_type'),
+                    (val(f,'color') or None) if kind=='organization' else None)
         add_audit(c,u['username'],'group:update' if old else 'group:create')
     return redirect('/groups')
 

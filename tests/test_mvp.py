@@ -80,7 +80,7 @@ class MVP(unittest.TestCase):
             with core.db() as c:
                 v=core.current_version(c,mid); first=v["id"]
                 self.assertEqual(v["number"],1)
-                self.assertEqual(c.execute("SELECT input_tokens FROM usage WHERE stage='minutes'").fetchone()[0],300)
+                self.assertEqual(c.execute("SELECT input_tokens FROM usage WHERE stage='minutes' AND job_id=?", (job["id"],)).fetchone()[0],300)
             submit(url+"/review",{"version":str(first),"content":"# 修正版\n決議なし。","notes":"追加メモ","q0":"成立していない。","action":"revise","consent":"yes"})
             job=worker.claim()
             snapshot=json.loads(job["snapshot"])
@@ -119,6 +119,68 @@ class MVP(unittest.TestCase):
             self.assertEqual(client.get(f'/version/{official["id"]}/md').status_code,303)
             self.assertEqual(client.post("/login",data={"username":"editor","password":"editor-test-password"}).status_code,303)
             self.assertEqual(client.get("/users").status_code,403)
+    def test_dashboard_calendar_favorites_and_costs(self):
+        with TestClient(app,follow_redirects=False) as client:
+            self.assertEqual(client.post("/login",data={"username":"admin","password":"test-only-local-password"}).status_code,303)
+            token=re.search(r'name="csrf" value="([^"]+)"',client.get("/").text)[1]
+
+            def submit(path, data=None, files=None):
+                response=client.post(path,data={"csrf":token,**(data or {})},files=files)
+                self.assertEqual(response.status_code,303,response.text[:200])
+                return response.headers['location']
+
+            with core.db() as c:
+                board=c.execute("SELECT id,parent_id,name,color FROM groups WHERE org_type='board'").fetchone()
+                term=c.execute("INSERT INTO groups(parent_id,kind,name) VALUES (?,'term','試験カレンダー期')",
+                               (board['id'],)).lastrowid
+            submit(f"/groups/{board['id']}",{"parent":board["parent_id"],"name":board["name"],
+                                           "org_type":"board","color":"rose"})
+            meeting=submit("/new",{"date":"2026-12-25","start":"09:00","end":"10:00",
+                                  "title":"カレンダー音声試験","group_id":term})
+            mid=int(meeting.rsplit('/',1)[1])
+            recording=b"fixture bytes for upload and file size"
+            submit(meeting+"/audio",files={"audio":("会議試験.mp3",recording,"audio/mpeg")})
+            self.assertIn(f'{len(recording)} B',client.get(meeting).text)
+            self.assertEqual(client.get(meeting+"/audio").content,recording)
+            with core.db() as c:
+                c.execute("UPDATE meetings SET transcript='音声の原文' WHERE id=?",(mid,))
+                job=c.execute("""INSERT INTO jobs(meeting_id,kind,state,snapshot,created)
+                                 VALUES (?,'initial','done','{}',0)""",(mid,)).lastrowid
+            worker.usage(job,"minutes","fixture",input_tokens=10,output_tokens=5,usd=.02,input_chars=50,output_chars=20)
+            submit(meeting+"/manual",{"content":"初版の議事録"})
+            with core.db() as c:
+                version=core.current_version(c,mid)["id"]
+            submit(meeting+"/review",{"version":version,"content":"修正済み議事録","action":"save"})
+            with core.db() as c:
+                version=core.current_version(c,mid)["id"]
+            submit(meeting+"/review",{"version":version,"content":"修正済み議事録","action":"submit","confirm":"yes"})
+            html=client.get(f"/?group={term}&sort=cost").text
+            for item in ("会議試験.mp3","4/5 段階","MCP：未連携","1,000字あたり", "Markdown","theme-rose"):
+                self.assertIn(item,html)
+            calendar=client.get("/calendar?month=2026-12&q=カレンダー音声試験").text
+            for item in ("2026年12月", "2026-11","2027-01","カレンダー音声試験","theme-rose"):
+                self.assertIn(item,calendar)
+            self.assertNotIn("カレンダー音声試験</a>",client.get("/calendar?month=2026-11").text)
+            submit("/users",{"username":"dashboard-reader","password":"test-dashboard-reader","role":"viewer"})
+            with TestClient(app,follow_redirects=False) as viewer:
+                self.assertEqual(viewer.post("/login",data={"username":"dashboard-reader","password":"test-dashboard-reader"}).status_code,303)
+                favorite_token=re.search(r'name="csrf" value="([^"]+)"',viewer.get(meeting).text)[1]
+                self.assertEqual(viewer.post(meeting+"/favorite",data={"action":"add","csrf":"wrong"}).status_code,403)
+                response=viewer.post(meeting+"/favorite?from=dashboard&favorites=1",data={"action":"add","csrf":favorite_token})
+                self.assertEqual(response.headers["location"],f"/?favorites=1#meeting-{mid}")
+                self.assertIn("カレンダー音声試験",viewer.get("/?favorites=1").text)
+                self.assertNotIn("カレンダー音声試験",client.get("/?favorites=1").text)
+                self.assertEqual(viewer.post(meeting+"/favorite",data={"action":"remove","csrf":favorite_token}).status_code,303)
+                self.assertNotIn("カレンダー音声試験",viewer.get("/?favorites=1").text)
+
+    def test_ecb_reference_conversion(self):
+        from exchange_rate import effective_rate, parse_rate
+        xml=b'<Envelope xmlns:x="http://www.ecb.int/vocabulary/2002-08-01/eurofxref"><x:Cube><x:Cube time="2026-12-24"><x:Cube currency="USD" rate="2"/><x:Cube currency="JPY" rate="324"/></x:Cube></x:Cube></Envelope>'
+        rate,day=parse_rate(xml)
+        self.assertEqual(day,"2026-12-24")
+        self.assertEqual(effective_rate({"fx_mode":"auto","ecb_rate":rate,"yen_per_usd":"150"}),162)
+        self.assertEqual(effective_rate({"fx_mode":"manual","ecb_rate":rate,"yen_per_usd":"150"}),150)
+
     def test_dictionary_engine(self):
         from dictionary_engine import record_candidates,confirm_from_official,learn_explicit,remove_active,export_csv,parse_csv
         c=sqlite3.connect(":memory:"); c.row_factory=sqlite3.Row

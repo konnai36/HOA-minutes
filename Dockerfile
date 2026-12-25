@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg poppler-
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY core.py app.py worker.py dictionary_engine.py groups.py import_keyaki.py ./
+COPY core.py app.py worker.py dictionary_engine.py groups.py import_keyaki.py meeting_dashboard.py exchange_rate.py ./
 COPY static ./static
 RUN mkdir -p /data && chown hoa:hoa /data
 USER hoa

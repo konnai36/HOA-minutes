@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 from urllib.parse import urlsplit
 import httpx
+from exchange_rate import fetch_rate
 from core import DATA, bootstrap, db, reference_context, safe_questions, save_version, add_audit
 from dictionary_engine import rank_dictionary, record_candidates
 
@@ -86,11 +87,11 @@ def budget_check(job_id, estimate):
         raise RuntimeError("設定した処理予算を超える見込みです。管理者に確認してください。")
 
 
-def usage(job_id, stage, model, seconds=0, input_tokens=0, output_tokens=0, usd=0):
+def usage(job_id, stage, model, seconds=0, input_tokens=0, output_tokens=0, usd=0, input_chars=None, output_chars=None):
     with db() as c:
-        c.execute("""INSERT INTO usage(job_id,stage,model,seconds,input_tokens,output_tokens,usd,created)
-                 VALUES(?,?,?,?,?,?,?,?)""",
-                  (job_id, stage, model, seconds, input_tokens, output_tokens, usd, time.time()))
+        c.execute("""INSERT INTO usage(job_id,stage,model,seconds,input_tokens,output_tokens,usd,created,input_chars,output_chars)
+                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                  (job_id, stage, model, seconds, input_tokens, output_tokens, usd, time.time(), input_chars, output_chars))
 
 
 def api_error(response, endpoint):
@@ -284,6 +285,7 @@ def generate(job, meeting, snapshot, transcript):
     # Conservative upper-bound proxy (UTF-8 bytes, plus prompt and overhead).
     language = "English" if snapshot.get("language") == "en" else "日本語"
     instructions = INSTRUCTIONS + f"\n議事録と質問の出力言語: {language}"
+    input_chars = len(input_text) + len(instructions)
     max_input = len((input_text+instructions).encode()) + 3000
     if TEXT_PROVIDER == "ollama":
         # Raw bytes are a conservative proxy; never silently truncate an overlong meeting.
@@ -295,12 +297,13 @@ def generate(job, meeting, snapshot, transcript):
             "messages":[{"role":"system","content":instructions},{"role":"user","content":input_text}],
             "options":{"num_ctx":OLLAMA_CONTEXT,"num_predict":OLLAMA_OUTPUT_LIMIT,"temperature":0.1}
         })
+        text=(result.get("message") or {}).get("content","")
         usage(job["id"], "minutes_local", "ollama:"+OLLAMA_TEXT_MODEL,
               input_tokens=int(result.get("prompt_eval_count",0) or 0),
-              output_tokens=int(result.get("eval_count",0) or 0),usd=0)
+              output_tokens=int(result.get("eval_count",0) or 0),usd=0,
+              input_chars=input_chars,output_chars=len(text))
         if result.get("done") is not True or result.get("done_reason") == "length":
             raise RuntimeError("ローカルAIの出力が未完了です。モデル・出力上限を確認してください。")
-        text=(result.get("message") or {}).get("content","")
     elif TEXT_PROVIDER == "openai":
         budget_check(job["id"], (max_input * INPUT_RATE + OUTPUT_LIMIT * OUTPUT_RATE) / 1_000_000)
         result = api_post("/responses", json={
@@ -310,12 +313,12 @@ def generate(job, meeting, snapshot, transcript):
         })
         u = result.get("usage") or {}
         inp, out = int(u.get("input_tokens", 0)), int(u.get("output_tokens", 0))
-        usage(job["id"], "minutes", TEXT_MODEL, input_tokens=inp, output_tokens=out,
-              usd=(inp*INPUT_RATE+out*OUTPUT_RATE)/1_000_000)
-        if result.get("status") != "completed":
-            raise RuntimeError("AI応答が未完了です。モデル設定や出力上限をご確認ください。")
         text = "".join(part.get("text", "") for item in result.get("output", [])
                        for part in item.get("content", []) if part.get("type") == "output_text")
+        usage(job["id"], "minutes", TEXT_MODEL, input_tokens=inp, output_tokens=out,
+              usd=(inp*INPUT_RATE+out*OUTPUT_RATE)/1_000_000,input_chars=input_chars,output_chars=len(text))
+        if result.get("status") != "completed":
+            raise RuntimeError("AI応答が未完了です。モデル設定や出力上限をご確認ください。")
     else:
         raise RuntimeError("HOA_TEXT_PROVIDER は openai または ollama を指定してください。")
     try:
@@ -385,7 +388,17 @@ def main():
             raise SystemExit("A worker is already running.")
         recover()
         print("HOA-minutes worker ready", flush=True)
+        next_rate_check = 0
         while True:
+            if time.monotonic() >= next_rate_check:
+                next_rate_check = time.monotonic() + 3600
+                with db() as c:
+                    mode = c.execute("SELECT value FROM settings WHERE key='fx_mode'").fetchone()
+                if mode and mode['value'] == 'auto' and (quote := fetch_rate()):
+                    rate, published = quote
+                    with db() as c:
+                        c.executemany("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                      [('ecb_rate',rate),('ecb_date',published)])
             job = claim()
             if job:
                 process(job)
