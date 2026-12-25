@@ -10,7 +10,7 @@ import tempfile
 from urllib.parse import urlsplit
 import httpx
 from exchange_rate import fetch_rate
-from core import DATA, bootstrap, db, reference_context, safe_questions, save_version, add_audit
+from core import DATA, bootstrap, db, reference_context, safe_questions, save_version, add_audit, job_access, allowed_job_sources
 from dictionary_engine import rank_dictionary, record_candidates
 
 AUDIO_MODEL = os.getenv("HOA_TRANSCRIBE_MODEL", "gpt-transcribe")
@@ -266,7 +266,10 @@ def generate(job, meeting, snapshot, transcript):
         enriched = dict(meeting)
         enriched["transcript"] = transcript
         enriched["notes"] = snapshot["notes"]
-        reference = reference_context(c, enriched, snapshot["document_ids"], snapshot.get("official_ids", []))
+        access=job_access(c,meeting,snapshot,job['kind'])
+        documents,minutes=allowed_job_sources(c,meeting,access)
+        reference=reference_context(c,enriched,set(documents).intersection(snapshot["document_ids"]),
+                                    set(minutes).intersection(snapshot.get("official_ids",[])))
         committee = c.execute("SELECT name FROM committees WHERE id=?", (meeting["committee_id"],)).fetchone()
     sources={"transcript":transcript,"notes":snapshot["notes"],"attendees":meeting["attendees"],
              "human_edit":snapshot.get("human_edits","")}
@@ -347,16 +350,21 @@ def claim():
 def process(job):
     mid = job["meeting_id"]
     try:
+        snapshot=json.loads(job["snapshot"])
         with db() as c:
-            meeting = dict(c.execute("SELECT * FROM meetings WHERE id=?", (mid,)).fetchone())
-        snapshot = json.loads(job["snapshot"])
+            meeting=dict(c.execute("SELECT * FROM meetings WHERE id=?", (mid,)).fetchone())
+            access=job_access(c,meeting,snapshot,job['kind'])
+            if not access.admin:
+                snapshot['dictionary']=[]
         transcript = transcribe(job, meeting, snapshot) if meeting["audio"] or meeting["transcript"] else ""
         minutes, questions, candidates, sources = generate(job, meeting, snapshot, transcript)
         with db() as c:
             c.execute("BEGIN IMMEDIATE")
             save_version(c, mid, minutes, questions, "AI生成" if job["kind"] == "initial" else "AI改訂",
                          snapshot["user"])
-            record_candidates(c, mid, candidates, sources)
+            access=job_access(c,meeting,snapshot,job['kind'])
+            if access.admin and access.groups[access.meeting_group(meeting)]['association_id']==access.default_group:
+                record_candidates(c, mid, candidates, sources)
             c.execute("UPDATE jobs SET state='done',finished=? WHERE id=?", (time.time(), job["id"]))
             c.execute("UPDATE meetings SET status='review',progress='確認・編集できます',error='',updated=? WHERE id=?",
                       (time.time(), mid))

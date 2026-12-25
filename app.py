@@ -18,10 +18,13 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import UploadFile
+from starlette.concurrency import run_in_threadpool
 from dictionary_engine import (save_active, learn_member, learn_explicit, confirm_from_official,
                                export_csv, parse_csv, remove_active, clean_term)
 from exchange_rate import SOURCE_PAGE, effective_rate
-from meeting_dashboard import audio_info, group_tree, load_meetings, meeting_stages, size_label
+from access import Access, may_process, visible_documents
+from inquiry import find_answers
+from meeting_dashboard import audio_info, group_tree, load_meetings, meeting_stages, redact_meeting, size_label
 from groups import COLORS, KINDS, ORG_TYPES, PARENTS, display_cost, paths, settings, write_group, ensure_group
 from core import (DATA, MAX_AUDIO, STATES, BUSY, bootstrap, db, digest, check_password,
                   hash_password, add_audit, current_version, save_version, queue, extract_document)
@@ -120,16 +123,18 @@ def panel(title,body):
     return f'<section class="panel"><div class="sectionhead"><h2>{title}</h2></div>{body}</section>'
 
 def page(title,body,user=None,refresh=False):
-    links=[("/", "ダッシュボード"),("/calendar","カレンダー"),("/new","新規会議"),("/masters","委員会・名簿"),("/knowledge","規約・資料・辞書")]
+    links=[("/", "ダッシュボード"),("/calendar","カレンダー"),("/new","新規会議"),("/masters","委員会・名簿"),("/knowledge","規約・資料"),("/inquiry","問い合わせ")]
     if user and user["role"]=="admin":
         links.extend((("/groups","グループ・会議タイプ"),("/users","ユーザー管理"),("/settings","全体設定")))
+    if user and user["role"]!="admin":
+        links=[link for link in links if link[0]!="/masters"]
     if user and user["read_only"]:
         links=[link for link in links if link[0]!="/new"]
     with db() as c:
         config=settings(c)
     if config["language"]=="en":
         labels={"/":"Dashboard","/calendar":"Calendar","/new":"New meeting","/masters":"Committees and members",
-                "/knowledge":"Documents and dictionary","/groups":"Groups and meeting types",
+                "/knowledge":"Documents","/inquiry":"Ask","/groups":"Groups and meeting types",
                 "/users":"Users","/settings":"Settings"}
         links=[(path,labels[path]) for path,label in links]
     nav=''.join(f'<a href="{path}">{e(label)}</a>' for path,label in links)
@@ -211,12 +216,12 @@ async def logout(req:Request):
     r=redirect("/login"); r.delete_cookie(COOKIE,secure=SECURE,httponly=True,samesite="strict")
     return r
 
-DASHBOARD_FILTERS = ('group','q','status','type','favorites','sort','view','month')
+DASHBOARD_FILTERS = ('group','q','status','type','favorites','sort','view','month','terms')
 SORT_LABELS = [('recent','開催日が新しい順'),('oldest','開催日が古い順'),('updated','更新が新しい順'),
                ('cost','費用が高い順'),('audio','容量が大きい順'),('title','会議名順')]
 STAGE_NAMES = ('文字起こし','議事録作成','修正','確定提出','MCP')
 STAGE_LABELS = {'done':'完了','skipped':'省略','pending':'未完了','queued':'処理待ち',
-                'processing':'処理中','failed':'失敗','unavailable':'未連携'}
+                'processing':'処理中','failed':'失敗','unavailable':'未連携','restricted':'閲覧対象外'}
 
 
 def dashboard_filters(req):
@@ -250,7 +255,7 @@ async def set_favorite(mid: int, req: Request):
     if action not in ('add','remove'):
         raise HTTPException(400,'お気に入りの操作を確認してください。')
     with db() as c:
-        get_meeting(c,mid)
+        get_meeting(c,mid,u)
         if action=='add':
             c.execute('INSERT OR IGNORE INTO meeting_favorites(user_id,meeting_id) VALUES (?,?)',(u['id'],mid))
         else:
@@ -261,7 +266,11 @@ async def set_favorite(mid: int, req: Request):
 
 
 def stage_meter(row):
+    if not row["rights"].drafts:
+        return '<p class="muted">確定提出済み</p>'
     stages=meeting_stages(row)
+    if not row['rights'].transcript:
+        stages[0]='restricted'
     settled=sum(state in ('done','skipped') for state in stages)
     parts=[]
     for name,state in zip(STAGE_NAMES,stages):
@@ -273,6 +282,8 @@ def stage_meter(row):
 
 
 def meeting_cost(row, config):
+    if not row["rights"].update:
+        return ""
     if not row['usage_rows']:
         return '<div class="meeting-cost"><strong>費用記録なし</strong></div>'
     text_usd=max(0,row['usd']-row['audio_usd'])
@@ -303,7 +314,7 @@ def dashboard_card(u,row,config,filters,show_path=False):
     mid=row['id']
     url=f'/meeting/{mid}'
     name,size=row['audio_info']
-    audio=f'<span class="muted">音声なし</span>'
+    audio='<span class="muted">音声なし</span>' if row['rights'].audio else ''
     if size is not None:
         audio=f'<a href="{url}/audio" title="{e(name)}">{e(name)}</a> <small>{size_label(size)}</small>'
         if row['duration']:
@@ -311,7 +322,7 @@ def dashboard_card(u,row,config,filters,show_path=False):
     elif name:
         audio=f'<span class="muted">{e(name)} · ファイルなし</span>'
     links=[]
-    if row['transcript_chars']:
+    if row['rights'].transcript and row['transcript_chars']:
         links.append(f'<a href="{url}/transcript">文字起こし</a>')
     if vid:=row['version_id']:
         links.extend((f'<a href="/version/{vid}/md">Markdown</a>',f'<a href="/version/{vid}/docx">Word</a>'))
@@ -337,14 +348,17 @@ def render_group_tree(u,meetings,hierarchy,config,filters):
             is_open=' open' if group['kind'] in ('federation','association') else ''
             branch_cards=cards(by_group[gid])
             if branch_cards and group['kind']!='term':
-                branch_cards='<details class="unassigned"><summary>期未設定</summary>'+branch_cards+'</details>'
+                branch_cards='<details class="unassigned"><summary>このグループの会議</summary>'+branch_cards+'</details>'
             result.append(f'<details class="group-branch theme-{e(group["theme"])}" data-group="{gid}"{is_open}>'
                           f'<summary><span class="theme-dot"></span> {e(group["name"])} '
                           f'<span class="muted">{totals[gid]}件</span></summary>{branches(gid)}{branch_cards}</details>')
         return ''.join(result)
+    ungrouped=cards(by_group[None])
+    if ungrouped:
+        ungrouped='<details open><summary>グループ非表示</summary>'+ungrouped+'</details>'
     return ('<div class="tree-actions" hidden><button type="button" class="secondary" data-tree="open">すべて展開</button>'
             '<button type="button" class="secondary" data-tree="close">すべて折りたたむ</button></div>'
-            f'<div id="meeting-tree">{branches()}</div><script src="/static/meeting-dashboard.js" defer></script>')
+            f'<div id="meeting-tree">{branches()}{ungrouped}</div><script src="/static/meeting-dashboard.js" defer></script>')
 
 
 def calendar_month(raw):
@@ -405,16 +419,23 @@ def home(req: Request):
         filters['view']='calendar'
     with db() as c:
         config=settings(c)
-        hierarchy=paths(c)
-        meetings=[dict(row) for row in load_meetings(c,u['id'])]
+        access=Access(c,u)
+        hierarchy=access.groups
+        meetings=[visible for row in load_meetings(c,u['id']) if (visible:=redact_meeting(row,access))]
         types=list(c.execute('SELECT name FROM meeting_types ORDER BY name'))
     month=calendar_month(filters.get('month',''))
     view=filters.get('view','tree')
     if view not in ('tree','list','calendar'):
         raise HTTPException(400,'表示形式を選択してください。')
     selected=filters.get('group')
-    if selected and (not selected.isdecimal() or int(selected) not in hierarchy):
+    nav_groups=access.navigation_groups()
+    if selected and (not selected.isdecimal() or int(selected) not in nav_groups):
         raise HTTPException(400,'グループを選択してください。')
+    show_terms=filters.get('terms')=='1'
+    shown={gid for gid in nav_groups if hierarchy[gid]['dashboard_visible'] and
+           (show_terms or hierarchy[gid]['kind']!='term')}
+    display_hierarchy={gid:{**hierarchy[gid], 'parent_id':next((ancestor for ancestor in
+                       access.ancestors(hierarchy[gid]['parent_id']) if ancestor in shown),None)} for gid in shown}
     eligible=set(hierarchy)
     if selected:
         eligible={int(selected)}
@@ -422,8 +443,10 @@ def home(req: Request):
             eligible.update(children)
     visible=[]
     for row in meetings:
-        group=row['group_id'] or row['roster_group'] or int(config['default_association'])
-        row['hierarchy_path']=hierarchy[group]['path']
+        group=row['scope']
+        chain=[gid for gid in access.ancestors(group) if gid in shown]
+        row['display_group']=chain[0] if chain else None
+        row['hierarchy_path']=' › '.join(hierarchy[gid]['name'] for gid in reversed(chain))
         row['theme']=hierarchy[group]['theme']
         row['organization']=hierarchy[group]['organization']
         if (group not in eligible
@@ -454,10 +477,11 @@ def home(req: Request):
     mode_links=''.join(f'<a class="{"primary" if view==mode else "secondary"}" '
                        f'href="{e(dashboard_url(filters,view=mode))}">{label}</a>'
                        for mode,label in (('tree','階層'),('list','一覧'),('calendar','月間カレンダー')))
-    if not u['read_only']:
+    if access.can_create():
         mode_links+='<a class="primary new-meeting" href="/new">＋ 新規会議</a>'
     fields=field('会議名・グループ','q',filters.get('q',''),typ='search')
-    options=sorted(((row['id'],row['path']) for row in hierarchy.values()),key=lambda row:row[1])
+    options=sorted(((gid,' › '.join(hierarchy[item]['name'] for item in reversed(list(access.ancestors(gid)))
+                                  if item in shown)) for gid in shown),key=lambda row:row[1])
     fields+=select_field('グループ','group',options,selected,'すべて')
     fields+=select_field('状態','status',STATES.items(),filters.get('status'),'すべて')
     fields+=select_field('会議タイプ','type',[(name,name) for (name,) in types],filters.get('type'),'すべて')
@@ -469,6 +493,8 @@ def home(req: Request):
         fields+=f'<input type="hidden" name="month" value="{current_month}">'
     checked=' checked' if filters.get('favorites')=='1' else ''
     fields+=f'<label class="check"><input type="checkbox" name="favorites" value="1"{checked}>お気に入りのみ</label>'
+    if view=="tree":
+        fields+=f'<label class="check"><input type="checkbox" name="terms" value="1"{" checked" if show_terms else ""}>期を表示</label>'
     filter_bar=(f'<form method="get" action="/" class="stack dashboard-filters">'
                 f'<input type="hidden" name="view" value="{view}">'
                 f'{fields}'
@@ -479,7 +505,7 @@ def home(req: Request):
     elif not visible:
         content='<p class="empty">条件に一致する会議はありません。</p>'
     elif view=='tree':
-        content=render_group_tree(u,visible,hierarchy,config,filters)
+        content=render_group_tree(u,visible,display_hierarchy,config,filters)
     else:
         content=''.join(dashboard_card(u,row,config,filters,True) for row in visible)
     note=('<p class="muted dashboard-note">費用は推定額です。OpenAIの議事録生成は入出力トークン、'
@@ -495,9 +521,13 @@ def new_view(req:Request):
     if u["read_only"]:
         raise HTTPException(403,"閲覧専用ユーザーは会議を登録できません。")
     with db() as c:
-        placement=meeting_placement(c)
-        groups=c.execute("SELECT * FROM committees ORDER BY name").fetchall()
-        members=c.execute("SELECT m.*,c.name AS committee FROM members m JOIN committees c ON c.id=m.committee_id ORDER BY c.name,m.name").fetchall()
+        access=Access(c,u)
+        if not access.can_create():
+            raise HTTPException(403,"会議を登録できる所属グループがありません。")
+        placement=meeting_placement(c,access=access)
+        groups=[row for row in c.execute("SELECT * FROM committees ORDER BY name") if access.rights(row['group_id']).update]
+        members=[row for row in c.execute("SELECT m.*,c.name AS committee,c.group_id FROM members m JOIN committees c ON c.id=m.committee_id ORDER BY c.name,m.name")
+                 if access.rights(row['group_id']).update]
     opts='<option value="">その他 / 未指定</option>'+''.join(f'<option value="{g["id"]}">{e(g["name"])}</option>' for g in groups)
     checks=''.join(f'<label class="check"><input type="checkbox" name="member" value="{m["id"]}">{e(m["name"])} <small>{e(m["committee"])} {e(m["role"])}</small></label>' for m in members)
     body=field("会議名","title",required=True)+f'<label>委員会・会議体<select name="committee">{opts}</select></label>'
@@ -517,19 +547,32 @@ async def new_meeting(req:Request):
     selected=[int(i) for i in f.getlist("member")]
     cid=int(val(f,"committee")) if val(f,"committee") else None
     with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        access=Access(c,u)
         group_id,type_id=placement_values(c,f)
+        scope=group_id or access.committees.get(cid) or access.default_group
+        if not access.rights(scope).update or (cid and cid not in access.committees):
+            raise HTTPException(403,"会議を登録できる所属グループを選択してください。")
         if group_id:
-            cid=committee_for_term(c,group_id,cid)
-        members=[m["name"] for m in c.execute("SELECT id,name FROM members") if m["id"] in selected]
+            cid=committee_for_group(c,group_id,cid)
+        members=[m["name"] for m in c.execute("SELECT id,name,committee_id FROM members")
+                 if m["id"] in selected and (access.admin or
+                 (m["committee_id"]==cid and access.rights(access.committees.get(cid)).update))]
         attendees="\n".join(members+[val(f,"attendees",10000)]).strip()
         mid=c.execute("INSERT INTO meetings(title,committee_id,date,start,end,attendees,observers,notes,created,updated,group_id,type_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(title,cid,dt,start,end,attendees,val(f,"observers",10000),val(f,"notes",30000),time.time(),time.time(),group_id,type_id)).lastrowid
         add_audit(c,u["username"],"meeting:create",mid)
     return redirect(f"/meeting/{mid}")
 
-def get_meeting(c,mid):
+def get_meeting(c,mid,user,permission=None):
     m=c.execute("SELECT m.*,c.name AS committee FROM meetings m LEFT JOIN committees c ON c.id=m.committee_id WHERE m.id=?",(mid,)).fetchone()
     if not m:
         raise HTTPException(404,"会議が見つかりません。")
+    rights=Access(c,user).meeting(m)
+    official=c.execute('SELECT 1 FROM versions WHERE meeting_id=? AND official=1 LIMIT 1',(mid,)).fetchone()
+    if not rights.read or not (rights.drafts or official):
+        raise HTTPException(404,"会議が見つかりません。")
+    if permission and not getattr(rights,permission):
+        raise HTTPException(403,"この操作の権限がありません。")
     return m
 
 def ensure_edit(m):
@@ -567,21 +610,32 @@ CONSENT=('<p class="muted">文字起こし: '+e(AUDIO_ENGINE)+' · 議事録: '+
 def meeting_view(mid:int,req:Request):
     u=auth(req); url=f"/meeting/{mid}"
     with db() as c:
-        m=get_meeting(c,mid); v=current_version(c,mid)
+        m=get_meeting(c,mid,u)
+        access=Access(c,u)
+        rights=access.meeting(m)
         config=settings(c)
-        dashboard_row=load_meetings(c,u["id"],mid)[0]
-        location=paths(c).get(m["group_id"],{}).get("path")
-        meeting_type=c.execute("SELECT name FROM meeting_types WHERE id=?", (m["type_id"],)).fetchone()
-        placement=meeting_placement(c,m["group_id"],m["type_id"])
-        source_docs=c.execute("SELECT id,title,kind FROM documents WHERE meeting_id=? ORDER BY id",(mid,)).fetchall()
-        versions=c.execute("SELECT * FROM versions WHERE meeting_id=? ORDER BY number DESC",(mid,)).fetchall()
-        jobs=c.execute("""SELECT j.*,COALESCE(SUM(u.usd),0) AS usd,COALESCE(SUM(u.input_tokens),0) AS inp,COALESCE(SUM(u.output_tokens),0) AS oup FROM jobs j LEFT JOIN usage u ON u.job_id=j.id WHERE j.meeting_id=? GROUP BY j.id ORDER BY j.id DESC""",(mid,)).fetchall()
-    busy=m["status"] in BUSY; locked=m["status"]=="submitted"; editable=not busy and not locked and not u["read_only"]
+        dashboard_row=redact_meeting(load_meetings(c,u["id"],mid)[0],access)
+        location=' › '.join(access.groups[gid]['name'] for gid in
+                            reversed(list(access.ancestors(access.meeting_group(m))))
+                            if access.groups[gid]['dashboard_visible'])
+        meeting_type=c.execute("SELECT name FROM meeting_types WHERE id=?",(m["type_id"],)).fetchone()
+        placement=meeting_placement(c,m["group_id"],m["type_id"],access)
+        source_docs=visible_documents(c,access,mid)
+        versions=c.execute("""SELECT * FROM versions WHERE meeting_id=? AND (official=1 OR ?)
+                              ORDER BY number DESC""",(mid,rights.drafts)).fetchall()
+        v=versions[0] if versions else None
+        jobs=c.execute("""SELECT j.*,COALESCE(SUM(u.usd),0) AS usd,COALESCE(SUM(u.input_tokens),0) AS inp,
+                          COALESCE(SUM(u.output_tokens),0) AS oup FROM jobs j LEFT JOIN usage u ON u.job_id=j.id
+                          WHERE j.meeting_id=? GROUP BY j.id ORDER BY j.id DESC""",(mid,)).fetchall() if rights.update else []
+        can_process=may_process(access,m,'initial')
+    busy=rights.drafts and m["status"] in BUSY
+    locked=m["status"]=="submitted"
+    editable=rights.update and not busy and not locked
     body='<a class="muted" href="/">← 会議一覧</a>'
     detail=f'<div class="meta">{e(location or m["committee"] or "その他")}　{e(meeting_type["name"] if meeting_type else "")}　{e(m["date"])}　{e(m["start"])}–{e(m["end"])}</div>'
-    if not busy and not u["read_only"]:
+    if editable:
         detail+='<details><summary>所属・会議タイプ</summary>'+post(u,url+"/placement",placement+button("保存","secondary"))+'</details>'
-    if m["error"]:
+    if rights.drafts and m["error"]:
         detail+=f'<p class="alert">{e(m["error"])}</p>'
     if source_docs:
         detail+='<ul>'+''.join(f'<li><a href="/knowledge/document/{d["id"]}">{e(d["title"])}</a> · {e(d["kind"])}</li>'
@@ -589,28 +643,29 @@ def meeting_view(mid:int,req:Request):
     if busy:
         detail+=f'<p class="progress">{e(m["progress"])}　自動更新中</p>'
     if editable:
-        detail+='<details><summary>出席者・自由メモを編集</summary>'+post(u,url+"/meta",area("出席者","attendees",m["attendees"],3)+area("オブザーバー","observers",m["observers"],2)+area("自由メモ","notes",m["notes"],5)+area("辞書へ追加（1行1語、または 誤表記 → 正式表記）","learn_terms",rows=3)+button("保存","secondary"))+'</details>'
-    else:
+        detail+='<details><summary>出席者・自由メモを編集</summary>'+post(u,url+"/meta",area("出席者","attendees",m["attendees"],3)+area("オブザーバー","observers",m["observers"],2)+area("自由メモ","notes",m["notes"],5)+(area("辞書へ追加（1行1語、または 誤表記 → 正式表記）","learn_terms",rows=3) if u["role"]=="admin" else "")+button("保存","secondary"))+'</details>'
+    elif rights.drafts:
         detail+=f'<p>出席者: {e(m["attendees"])}</p><p>オブザーバー: {e(m["observers"])}</p>'
     detail+=favorite_button(u,dashboard_row)+stage_meter(dashboard_row)+meeting_cost(dashboard_row,config)
     detail+=f'<p class="muted">{exchange_caption(config)}</p>'
-    body+=panel(e(m["title"])+" "+badge(m["status"]),detail)
+    body+=panel(e(m["title"])+" "+badge(dashboard_row["status"]),detail)
     audio=""
-    if m["audio"]:
+    if rights.audio and m["audio"]:
         audio_name,audio_size=audio_info(dashboard_row,DATA)
         duration=f' ／ {m["duration"]/60:,.1f} 分' if m['duration'] else ''
         audio+=f'<p>音声登録済み　{e(audio_name)} ／ {size_label(audio_size)}{duration}</p>'
         if audio_size is not None:
             audio+=f'<audio controls preload="none" src="{url}/audio"></audio><p><a href="{url}/audio" download>音声を保存</a></p>'
-    elif editable and not m["transcript"]:
+    elif editable and not (m["audio"] or m["transcript"]):
         audio+=post(u,url+"/audio",'<label>音声ファイル（1会議1ファイル）<input name="audio" type="file" accept="audio/*,.mp4,.m4a" required></label>'+button("音声を登録","secondary"),True)
-    if m["transcript"]:
+    if rights.transcript and m["transcript"]:
         audio+=f'<details><summary>文字起こし原文</summary><a href="{url}/transcript">原文をダウンロード</a><pre>{e(m["transcript"])}</pre></details>'
     if editable and not m["audio"] and not m["transcript"] and not v:
         audio+='<details><summary>文字起こし済みの場合（音声なしの試験）</summary>'+post(u,url+"/transcript",area("文字起こし","transcript",rows=8)+button("原文を登録","secondary"))+'</details>'
-    if editable and not v and (m["audio"] or m["transcript"]):
+    if editable and can_process and not v and (m["audio"] or m["transcript"]):
         audio+=post(u,url+"/run",CONSENT+button("AI議事録作成を開始"))
-    body+=panel("録音・文字起こし",audio)
+    if audio:
+        body+=panel("録音・文字起こし",audio)
     if v:
         heading=f'議事録 v{v["number"]} <span class="exports"><a href="/version/{v["id"]}/md">Markdown</a> · <a href="/version/{v["id"]}/docx">Word</a></span>'
         if not editable:
@@ -626,23 +681,28 @@ def meeting_view(mid:int,req:Request):
             editor+=''.join(question(q,i) for i,q in enumerate(questions[:10]))
             if len(questions)>10:
                 editor+=f'<details><summary>残り{len(questions)-10}件</summary>'+''.join(question(q,i) for i,q in enumerate(questions[10:],10))+'</details>'
-            editor+=area("追加情報・自由指示（AI改訂に利用）","notes",m["notes"],5)+area("確実な用語・訂正を辞書へ追加（1行1語、または 誤表記 → 正式表記）","learn_terms",rows=3)+CONSENT
-            editor+='<div class="actions"><button class="secondary" name="action" value="save">修正版を保存</button><button class="primary" name="action" value="revise">AIで改訂する</button></div><hr><label class="check"><input name="confirm" type="checkbox" value="yes">内容を確認し、正式版として提出します</label><button class="submit" name="action" value="submit">正式版を確定・提出</button>'
+            editor+=area("追加情報・自由指示（AI改訂に利用）","notes",m["notes"],5)+(area("確実な用語・訂正を辞書へ追加（1行1語、または 誤表記 → 正式表記）","learn_terms",rows=3) if u["role"]=="admin" else "")+CONSENT
+            editor+='<div class="actions"><button class="secondary" name="action" value="save">修正版を保存</button>'
+            if can_process:
+                editor+='<button class="primary" name="action" value="revise">AIで改訂する</button>'
+            editor+='</div><hr><label class="check"><input name="confirm" type="checkbox" value="yes">内容を確認し、正式版として提出します</label><button class="submit" name="action" value="submit">正式版を確定・提出</button>'
             editor=post(u,url+"/review",editor)
         body+=panel(heading,editor)
     elif editable:
         body+='<details class="panel"><summary>AIを使わず手動で議事録を作成</summary>'+post(u,url+"/manual",area("議事録","content",rows=10)+button("初版を保存","secondary"))+'</details>'
     body+=panel("バージョン履歴",table(["版","種類","作成者","出力"],[[f'v{x["number"]} {"· 正式" if x["official"] else ""}',e(x["source"]),e(x["author"]),f'<a href="/version/{x["id"]}/md">MD</a> · <a href="/version/{x["id"]}/docx">Word</a>'] for x in versions]))
-    body+=panel("処理履歴・推定API費用",table(["処理","状態","秒","入力/出力 token",config["currency"]],[[e(x["kind"]),e(x["state"]),str(int((x["finished"] or time.time())-x["started"])) if x["started"] else "—",f'{x["inp"]:,} / {x["oup"]:,}',display_cost(x["usd"],config)] for x in jobs])+'<p class="muted">成功リクエストの推定額。失敗課金・外部リソースの費用を除きます。</p>')
+    if rights.update:
+        body+=panel("処理履歴・推定API費用",table(["処理","状態","秒","入力/出力 token",config["currency"]],[[e(x["kind"]),e(x["state"]),str(int((x["finished"] or time.time())-x["started"])) if x["started"] else "—",f'{x["inp"]:,} / {x["oup"]:,}',display_cost(x["usd"],config)] for x in jobs])+'<p class="muted">成功リクエストの推定額。失敗課金・外部リソースの費用を除きます。</p>')
     return page("会議詳細",body,u,busy)
 
 @app.post("/meeting/{mid}/meta")
 async def meta(mid:int,req:Request):
     u,f=await form(req)
     with db() as c:
-        c.execute("BEGIN IMMEDIATE"); ensure_edit(get_meeting(c,mid))
+        c.execute("BEGIN IMMEDIATE"); ensure_edit(get_meeting(c,mid,u,"update"))
         c.execute("UPDATE meetings SET attendees=?,observers=?,notes=?,updated=? WHERE id=?",(val(f,"attendees",10000),val(f,"observers",10000),val(f,"notes",30000),time.time(),mid))
-        learn_explicit(c,val(f,"learn_terms",15000))
+        if u["role"]=="admin":
+            learn_explicit(c,val(f,"learn_terms",15000))
         add_audit(c,u["username"],"meeting:edit",mid)
     return redirect(f"/meeting/{mid}")
 
@@ -650,7 +710,7 @@ async def meta(mid:int,req:Request):
 async def audio_upload(mid:int,req:Request):
     u,f=await form(req)
     with db() as c:
-        m=get_meeting(c,mid); ensure_edit(m)
+        m=get_meeting(c,mid,u,"update"); ensure_edit(m)
         if m["audio"] or m["transcript"]:
             raise HTTPException(409,"音声または原文は登録済みです。")
     try:
@@ -661,7 +721,7 @@ async def audio_upload(mid:int,req:Request):
         await f.close()
     try:
         with db() as c:
-            c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid); ensure_edit(m)
+            c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid,u,"update"); ensure_edit(m)
             if m["audio"] or m["transcript"]:
                 raise HTTPException(409,"音声または原文は登録済みです。")
             c.execute("UPDATE meetings SET audio=?,audio_name=?,updated=? WHERE id=?",(relative,original,time.time(),mid))
@@ -672,9 +732,9 @@ async def audio_upload(mid:int,req:Request):
 
 @app.get("/meeting/{mid}/audio")
 def audio_file(mid:int,req:Request):
-    auth(req)
+    u=auth(req)
     with db() as c:
-        m=get_meeting(c,mid)
+        m=get_meeting(c,mid,u,"audio")
     path=DATA/m["audio"]
     if not m["audio"] or not path.is_file():
         raise HTTPException(404,"音声がありません。")
@@ -686,7 +746,7 @@ async def transcript_upload(mid:int,req:Request):
     if not t:
         raise HTTPException(400,"文字起こしを入力してください。")
     with db() as c:
-        c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid); ensure_edit(m)
+        c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid,u,"update"); ensure_edit(m)
         if m["audio"] or m["transcript"]:
             raise HTTPException(409,"原文は登録済みです。")
         c.execute("UPDATE meetings SET transcript=?,updated=? WHERE id=?",(t,time.time(),mid))
@@ -695,9 +755,11 @@ async def transcript_upload(mid:int,req:Request):
 
 @app.get("/meeting/{mid}/transcript")
 def transcript_download(mid:int,req:Request):
-    auth(req)
+    u=auth(req)
     with db() as c:
-        m=get_meeting(c,mid)
+        m=get_meeting(c,mid,u,"transcript")
+    if not m["transcript"]:
+        raise HTTPException(404,"文字起こしがありません。")
     return Response(m["transcript"],media_type="text/plain; charset=utf-8",headers={"Content-Disposition":'attachment; filename="transcript.txt"'})
 
 @app.post("/meeting/{mid}/run")
@@ -706,7 +768,10 @@ async def run(mid:int,req:Request):
     if val(f,"consent")!="yes":
         raise HTTPException(400,"AI処理環境への送信確認が必要です。")
     with db() as c:
-        c.execute("BEGIN IMMEDIATE"); get_meeting(c,mid)
+        c.execute("BEGIN IMMEDIATE")
+        meeting=get_meeting(c,mid,u,"update")
+        if not may_process(Access(c,u),meeting,'initial'):
+            raise HTTPException(403,"AI処理に使う音声・文字起こしの閲覧権限が必要です。")
         if current_version(c,mid):
             raise HTTPException(409,"既存の議事録からAI改訂を開始してください。")
         queue(c,mid,"initial",u["username"])
@@ -718,7 +783,7 @@ async def manual(mid:int,req:Request):
     if not content:
         raise HTTPException(400,"議事録を入力してください。")
     with db() as c:
-        c.execute("BEGIN IMMEDIATE"); ensure_edit(get_meeting(c,mid))
+        c.execute("BEGIN IMMEDIATE"); ensure_edit(get_meeting(c,mid,u,"update"))
         if current_version(c,mid):
             raise HTTPException(409,"既に議事録があります。")
         save_version(c,mid,content,[],"手動作成",u["username"])
@@ -737,7 +802,12 @@ async def review(mid:int,req:Request):
     if action=="submit" and val(f,"confirm")!="yes":
         raise HTTPException(400,"正式版提出の確認が必要です。")
     with db() as c:
-        c.execute("BEGIN IMMEDIATE"); ensure_edit(get_meeting(c,mid)); v=current_version(c,mid)
+        c.execute("BEGIN IMMEDIATE")
+        meeting=get_meeting(c,mid,u,"update")
+        ensure_edit(meeting)
+        if action=="revise" and not may_process(Access(c,u),meeting,'revise'):
+            raise HTTPException(403,"AI処理に使う音声・文字起こしの閲覧権限が必要です。")
+        v=current_version(c,mid)
         if not v or str(v["id"])!=val(f,"version"):
             raise HTTPException(409,"版が更新されました。再読み込みしてください。")
         questions=json.loads(v["questions"])
@@ -748,7 +818,8 @@ async def review(mid:int,req:Request):
         if action=="submit":
             save_version(c,mid,content,questions,"正式提出",u["username"],official=1)
             c.execute("UPDATE meetings SET status='submitted',updated=? WHERE id=?",(time.time(),mid))
-            confirm_from_official(c,mid,content)
+            if u["role"]=="admin":
+                confirm_from_official(c,mid,content)
             add_audit(c,u["username"],"version:submit",mid)
         else:
             save_version(c,mid,content,questions,"手動修正",u["username"])
@@ -764,7 +835,7 @@ async def reopen(mid:int,req:Request):
     if not reason:
         raise HTTPException(400,"訂正理由を入力してください。")
     with db() as c:
-        c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid); v=current_version(c,mid)
+        c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid,u,"update"); v=current_version(c,mid)
         if m["status"]!="submitted" or not v["official"]:
             raise HTTPException(409,"正式版ではありません。")
         save_version(c,mid,v["content"],json.loads(v["questions"]),"訂正版開始",u["username"])
@@ -774,12 +845,12 @@ async def reopen(mid:int,req:Request):
 
 @app.get("/version/{vid}/{fmt}")
 def version_download(vid:int,fmt:str,req:Request):
-    auth(req)
+    u=auth(req)
     with db() as c:
         v=c.execute("SELECT * FROM versions WHERE id=?",(vid,)).fetchone()
         if not v:
             raise HTTPException(404,"版が見つかりません。")
-        m=get_meeting(c,v["meeting_id"])
+        m=get_meeting(c,v["meeting_id"],u,None if v["official"] else "drafts")
     name=f'HOA-minutes-{m["date"]}-meeting{m["id"]}-v{v["number"]}'
     if fmt=="md":
         return Response(v["content"],media_type="text/markdown; charset=utf-8",headers={"Content-Disposition":f'attachment; filename="{name}.md"'})
@@ -800,7 +871,7 @@ def version_download(vid:int,fmt:str,req:Request):
 
 @app.get("/masters")
 def masters(req:Request):
-    u=auth(req)
+    u=auth(req,True)
     with db() as c:
         groups=c.execute("SELECT * FROM committees ORDER BY name").fetchall()
         members=c.execute("SELECT m.*,c.name AS committee FROM members m JOIN committees c ON c.id=m.committee_id ORDER BY c.name,m.name").fetchall()
@@ -811,7 +882,7 @@ def masters(req:Request):
 
 @app.post("/masters/{kind}")
 async def master_add(kind:str,req:Request):
-    u,f=await form(req); name=val(f,"name",100)
+    u,f=await form(req,True); name=val(f,"name",100)
     if not name:
         raise HTTPException(400,"名前を入力してください。")
     with db() as c:
@@ -831,19 +902,41 @@ async def master_add(kind:str,req:Request):
 def knowledge(req:Request):
     u=auth(req)
     with db() as c:
+        access=Access(c,u)
+        docs=visible_documents(c,access)
+        locations=[(row["id"],row["path"]) for row in access.groups.values() if row["kind"]!="federation"
+                   and access.rights(row["id"]).documents and access.rights(row["id"]).update]
+        default_association=access.default_group
         words=c.execute("""SELECT d.*,COALESCE(o.source,'手動') AS origin FROM dictionary d
-                       LEFT JOIN dictionary_origins o ON d.term=o.term ORDER BY d.term""").fetchall()
-        docs=c.execute("SELECT d.id,d.title,d.kind,d.filename,LENGTH(d.content) AS chars,g.name AS association FROM documents d LEFT JOIN groups g ON g.id=d.association_id ORDER BY d.id DESC").fetchall()
-        associations=[(row["id"],row["path"]) for row in paths(c).values() if row["kind"]=="association"]
-        default_association=int(settings(c)["default_association"])
+                       LEFT JOIN dictionary_origins o ON d.term=o.term ORDER BY d.term""").fetchall() if access.admin else []
         candidates=c.execute("""SELECT k.*,COUNT(DISTINCT e.meeting_id) AS meetings,
                           COUNT(DISTINCT CASE WHEN e.confirmed=1 THEN e.meeting_id END) AS confirmed
                           FROM dictionary_candidates k LEFT JOIN dictionary_evidence e ON k.id=e.candidate_id
-                          WHERE k.state='pending' GROUP BY k.id ORDER BY confirmed DESC,meetings DESC,k.id DESC""").fetchall()
+                          WHERE k.state='pending' GROUP BY k.id ORDER BY confirmed DESC,meetings DESC,k.id DESC""").fetchall() if access.admin else []
     q=req.query_params.get("q","").strip()[:100]
     if q:
         words=[w for w in words if q.lower() in " ".join(w[k] for k in ("term","reading","category","note")).lower()]
-    body=panel("規約・細則・参考資料",'<p class="muted">PDF・DOCX・TXT・Markdown。画像のみのPDFは未対応。</p>'+post(u,"/knowledge/document",field("資料名","title",required=True)+select_field("組合","association_id",associations,default_association)+'<label>種類<select name="kind"><option>管理規約</option><option>細則</option><option>過去議事録</option><option>その他参考資料</option></select></label><label>ファイル<input type="file" name="file" accept=".pdf,.docx,.txt,.md" required></label>'+button("資料を登録","secondary"),True)+table(["資料名","組合","種類","抽出文字数"],[[f'<a href="/knowledge/document/{d["id"]}">{e(d["title"])}</a>',e(d["association"]),e(d["kind"]),f'{d["chars"]:,}'] for d in docs]))
+    upload=''
+    if locations:
+        upload=post(u,"/knowledge/document",field("資料名","title",required=True)+
+                    select_field("所属","group_id",locations,default_association)+
+                    select_field("閲覧範囲","visibility",[("draft","作成途中の閲覧権限がある人"),("shared","資料閲覧権限がある人")])+
+                    '<label>種類<select name="kind"><option>管理規約</option><option>細則</option><option>過去議事録</option><option>その他参考資料</option></select></label>'
+                    '<label>ファイル<input type="file" name="file" accept=".pdf,.docx,.txt,.md" required></label>'+
+                    button("資料を登録","secondary"),True)
+    document_rows=[]
+    for d in docs:
+        visibility='作成途中' if d['visibility']=='draft' else '共有'
+        control=''
+        if access.admin:
+            control='<details><summary>閲覧範囲</summary>'+post(u,f'/knowledge/document/{d["id"]}/visibility',
+                        select_field('閲覧範囲','visibility',[('draft','作成途中'),('shared','資料閲覧権限がある人')],
+                                     d['visibility'])+button('保存','secondary'))+'</details>'
+        document_rows.append([f'<a href="/knowledge/document/{d["id"]}">{e(d["title"])}</a>',
+                              e(d['association']),e(d['kind']),visibility,f'{d["chars"]:,}',control])
+    body=panel("規約・細則・参考資料",upload+table(["資料名","組合","種類","閲覧範囲","抽出文字数","操作"],document_rows))
+    if not access.admin:
+        return page("規約・資料",body,u)
     add=post(u,"/knowledge/dictionary",'<div class="three">'+field("登録用語","term",required=True)+field("読み方","reading")+field("分類","category")+'</div>'+field("備考・誤変換候補","note")+button("用語を登録・更新","secondary"))
     io_forms='<a class="secondary" href="/knowledge/dictionary.csv">辞書CSVダウンロード</a>'+post(u,"/knowledge/dictionary/import",'<label>CSV一括アップロード（UTF-8）<input type="file" name="file" accept=".csv,text/csv" required></label><p class="muted">同じ用語は上書き、新規用語は追記します。先にCSVをダウンロードしてバックアップできます。</p><label class="check"><input type="checkbox" name="confirm" value="yes">内容を確認し、辞書を一括更新します。</label>'+button("CSVを取り込む","secondary"),True)
     search=f'<form method="get" action="/knowledge" class="stack">{field("用語検索","q",q)}{button("検索","secondary")}</form>'
@@ -857,7 +950,7 @@ def knowledge(req:Request):
 
 @app.post("/knowledge/dictionary")
 async def dictionary(req:Request):
-    u,f=await form(req)
+    u,f=await form(req,True)
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
         save_active(c,val(f,"term",100),val(f,"reading",100),val(f,"category",100),val(f,"note",500))
@@ -866,14 +959,14 @@ async def dictionary(req:Request):
 
 @app.get("/knowledge/dictionary.csv")
 def dictionary_csv(req:Request):
-    auth(req)
+    auth(req,True)
     with db() as c:
         rows=c.execute("SELECT term,reading,category,note FROM dictionary ORDER BY term").fetchall()
     return Response(export_csv(rows),media_type="text/csv; charset=utf-8",headers={"Content-Disposition":'attachment; filename="hoa-dictionary.csv"'})
 
 @app.post("/knowledge/dictionary/import")
 async def dictionary_import(req:Request):
-    u,f=await form(req)
+    u,f=await form(req,True)
     try:
         if val(f,"confirm")!="yes":
             raise HTTPException(400,"一括更新の確認が必要です。")
@@ -895,7 +988,7 @@ async def dictionary_import(req:Request):
 
 @app.get("/knowledge/dictionary/{wid}/edit")
 def dictionary_edit(wid:int,req:Request):
-    u=auth(req)
+    u=auth(req,True)
     with db() as c:
         w=c.execute("SELECT * FROM dictionary WHERE id=?",(wid,)).fetchone()
     if not w:
@@ -905,7 +998,7 @@ def dictionary_edit(wid:int,req:Request):
 
 @app.post("/knowledge/dictionary/{wid}/edit")
 async def dictionary_edit_save(wid:int,req:Request):
-    u,f=await form(req)
+    u,f=await form(req,True)
     term=clean_term(val(f,"term",100))
     if not term:
         raise HTTPException(400,"有効な用語を入力してください。")
@@ -924,7 +1017,7 @@ async def dictionary_edit_save(wid:int,req:Request):
 
 @app.post("/knowledge/dictionary/{wid}/delete")
 async def dictionary_delete(wid:int,req:Request):
-    u,f=await form(req)
+    u,f=await form(req,True)
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
         row=c.execute("SELECT term FROM dictionary WHERE id=?",(wid,)).fetchone()
@@ -935,7 +1028,7 @@ async def dictionary_delete(wid:int,req:Request):
 
 @app.get("/knowledge/candidate/{kid}")
 def candidate_view(kid:int,req:Request):
-    u=auth(req)
+    u=auth(req,True)
     with db() as c:
         k=c.execute("SELECT * FROM dictionary_candidates WHERE id=?",(kid,)).fetchone()
         evidence=c.execute("""SELECT e.*,m.title FROM dictionary_evidence e JOIN meetings m ON m.id=e.meeting_id
@@ -949,7 +1042,7 @@ def candidate_view(kid:int,req:Request):
 
 @app.post("/knowledge/candidate/{kid}/{action}")
 async def candidate_action(kid:int,action:str,req:Request):
-    u,f=await form(req)
+    u,f=await form(req,True)
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
         k=c.execute("SELECT * FROM dictionary_candidates WHERE id=?",(kid,)).fetchone()
@@ -985,10 +1078,18 @@ async def document(req:Request):
         if not content.strip():
             raise HTTPException(400,"文字を抽出できませんでした。OCR済みの文書を使用してください。")
         with db() as c:
-            association=int(val(f,"association_id") or settings(c)["default_association"])
-            if not c.execute("SELECT 1 FROM groups WHERE id=? AND kind='association'", (association,)).fetchone():
-                raise HTTPException(400,"組合を選択してください。")
-            c.execute("INSERT INTO documents(title,kind,filename,path,content,created,association_id) VALUES(?,?,?,?,?,?,?)",(title,kind,original,relative,content,time.time(),association))
+            c.execute("BEGIN IMMEDIATE")
+            access=Access(c,u)
+            group=int(val(f,"group_id") or val(f,"association_id") or access.default_group)
+            association=access.groups.get(group,{}).get("association_id")
+            rights=access.rights(group)
+            visibility=val(f,"visibility") or ("shared" if access.admin else "draft")
+            if not association or not rights.documents or not rights.update:
+                raise HTTPException(403,"資料を登録できる所属を選択してください。")
+            if visibility not in ("draft","shared"):
+                raise HTTPException(400,"資料の閲覧範囲を選択してください。")
+            c.execute("""INSERT INTO documents(title,kind,filename,path,content,created,association_id,group_id,visibility)
+                         VALUES(?,?,?,?,?,?,?,?,?)""",(title,kind,original,relative,content,time.time(),association,group,visibility))
             add_audit(c,u["username"],"document:upload")
     except HTTPException:
         (DATA/relative).unlink(missing_ok=True); raise
@@ -999,12 +1100,33 @@ async def document(req:Request):
 
 @app.get("/knowledge/document/{did}")
 def document_file(did:int,req:Request):
-    auth(req)
+    u=auth(req)
     with db() as c:
-        d=c.execute("SELECT * FROM documents WHERE id=?",(did,)).fetchone()
-    if not d:
-        raise HTTPException(404,"資料が見つかりません。")
+        access=Access(c,u)
+        d=c.execute("SELECT id,filename,path,group_id,association_id,meeting_id,visibility FROM documents WHERE id=?",(did,)).fetchone()
+        if not d:
+            raise HTTPException(404,"資料が見つかりません。")
+        meeting=c.execute('SELECT id,group_id,committee_id FROM meetings WHERE id=?',
+                          (d['meeting_id'],)).fetchone()
+        official=c.execute('SELECT 1 FROM versions WHERE meeting_id=? AND official=1 LIMIT 1',
+                           (d['meeting_id'],)).fetchone()
+        if not access.document(d,meeting,bool(official)):
+            raise HTTPException(404,"資料が見つかりません。")
     return FileResponse(DATA/d["path"],filename=d["filename"])
+
+
+@app.post('/knowledge/document/{did}/visibility')
+async def change_document_visibility(did: int, req: Request):
+    u,f=await form(req,True)
+    visibility=val(f,'visibility')
+    if visibility not in ('shared','draft'):
+        raise HTTPException(400,'資料の閲覧範囲を選択してください。')
+    with db() as c:
+        if not c.execute('UPDATE documents SET visibility=? WHERE id=?',(visibility,did)).rowcount:
+            raise HTTPException(404,'資料が見つかりません。')
+        add_audit(c,u['username'],'document:visibility')
+    return redirect('/knowledge')
+
 
 def select_field(label, name, options, selected=None, empty=None):
     entries = ([('', empty)] if empty is not None else []) + list(options)
@@ -1013,31 +1135,51 @@ def select_field(label, name, options, selected=None, empty=None):
     return f'<label>{e(label)}<select name="{e(name)}">{choices}</select></label>'
 
 
-def meeting_placement(c, group_id=None, type_id=None):
-    terms = sorted((row['id'],row['path']) for row in paths(c).values() if row['kind']=='term')
-    types = list(c.execute('SELECT id,name FROM meeting_types ORDER BY id'))
-    return (select_field('所属・期','group_id',terms,group_id,'未指定') +
+def meeting_placement(c, group_id=None, type_id=None, access=None):
+    groups=paths(c)
+    options=[row for row in groups.values()
+             if row['kind']!='federation' and (access is None or access.rights(row['id']).update)]
+    locations=sorted(((row['id'],row['path']) for row in options if row['kind']!='term'),key=lambda row:row[1])
+    terms=sorted(((row['id'],row['path']) for row in options if row['kind']=='term'),key=lambda row:row[1])
+    selected=groups.get(group_id)
+    term=group_id if selected and selected['kind']=='term' else None
+    location=selected['parent_id'] if term else group_id
+    types=list(c.execute('SELECT id,name FROM meeting_types ORDER BY id'))
+    stage=''
+    if terms:
+        stage=(f'<details{" open" if term else ""}><summary>期を指定（任意）</summary>'+
+               select_field('期','term_id',terms,term,'未指定')+'</details>')
+    return (select_field('所属','group_id',locations,location,'未指定')+stage+
             select_field('会議タイプ','type_id',types,type_id,'未指定'))
 
 
 def placement_values(c, form_data):
-    group_id = int(val(form_data,'group_id')) if val(form_data,'group_id') else None
-    type_id = int(val(form_data,'type_id')) if val(form_data,'type_id') else None
-    if group_id and not c.execute("SELECT 1 FROM groups WHERE id=? AND kind='term'", (group_id,)).fetchone():
-        raise HTTPException(400,'期を選択してください。')
-    if type_id and not c.execute('SELECT 1 FROM meeting_types WHERE id=?', (type_id,)).fetchone():
+    group_id=int(val(form_data,'group_id')) if val(form_data,'group_id') else None
+    term_id=int(val(form_data,'term_id')) if val(form_data,'term_id') else None
+    type_id=int(val(form_data,'type_id')) if val(form_data,'type_id') else None
+    if group_id and not c.execute("SELECT 1 FROM groups WHERE id=? AND kind!='federation'",(group_id,)).fetchone():
+        raise HTTPException(400,'所属を選択してください。')
+    if term_id:
+        term=c.execute("SELECT parent_id FROM groups WHERE id=? AND kind='term'",(term_id,)).fetchone()
+        if not term or (group_id and term['parent_id']!=group_id):
+            raise HTTPException(400,'所属と期の組み合わせを確認してください。')
+        group_id=term_id
+    if type_id and not c.execute('SELECT 1 FROM meeting_types WHERE id=?',(type_id,)).fetchone():
         raise HTTPException(400,'会議タイプを選択してください。')
     return group_id,type_id
 
 
-def committee_for_term(c, group_id, current):
+def committee_for_group(c, group_id, current):
     hierarchy=paths(c)
-    node=hierarchy[hierarchy[group_id]['parent_id']]
-    organization=node if node['kind']=='organization' else hierarchy[node['parent_id']]
+    group=hierarchy[group_id]
+    while group['kind'] not in ('association','organization'):
+        group=hierarchy[group['parent_id']]
+    if group['kind']=='association':
+        return None
     if current and c.execute('SELECT 1 FROM committees WHERE id=? AND group_id=?',
-                             (current,organization['id'])).fetchone():
+                             (current,group['id'])).fetchone():
         return current
-    row=c.execute('SELECT id FROM committees WHERE group_id=? ORDER BY id', (organization['id'],)).fetchone()
+    row=c.execute('SELECT id FROM committees WHERE group_id=? ORDER BY id', (group['id'],)).fetchone()
     return row['id'] if row else None
 
 
@@ -1046,11 +1188,19 @@ async def change_placement(mid: int, req: Request):
     u,f=await form(req)
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
-        meeting=get_meeting(c,mid)
-        if meeting['status'] in BUSY:
-            raise HTTPException(409,'処理中の会議は変更できません。')
+        meeting=get_meeting(c,mid,u,"update")
+        ensure_edit(meeting)
+        access=Access(c,u)
         group_id,type_id=placement_values(c,f)
-        committee=committee_for_term(c,group_id,meeting['committee_id']) if group_id else meeting['committee_id']
+        old=access.meeting_group(meeting)
+        committee=committee_for_group(c,group_id,meeting['committee_id']) if group_id else meeting['committee_id']
+        destination=group_id or access.committees.get(committee) or access.default_group
+        if (not access.rights(destination).update or
+            access.groups[old]['association_id']!=access.groups[destination]['association_id']):
+            raise HTTPException(403,'所属変更先の更新権限を確認してください。')
+        if destination!=old and (not access.admin or c.execute(
+                'SELECT 1 FROM versions WHERE meeting_id=? AND official=1 LIMIT 1',(mid,)).fetchone()):
+            raise HTTPException(409,'所属の移動は確定前に管理者が行ってください。')
         c.execute('UPDATE meetings SET group_id=?,type_id=?,committee_id=?,updated=? WHERE id=?',
                   (group_id,type_id,committee,time.time(),mid))
         add_audit(c,u['username'],'meeting:placement',mid)
@@ -1109,11 +1259,13 @@ def group_admin(req: Request):
         if row['kind']=='organization':
             edit+=select_field('組織タイプ','org_type',ORG_TYPES.items(),row['org_type'])
             edit+=select_field('テーマ色','color',COLORS.items(),row['color'])
+        edit+=select_field('ダッシュボード表示','dashboard_visible',[(1,'表示'),(0,'非表示')],row['dashboard_visible'])
         action=f'/groups/{row["id"]}'
         controls='<details><summary>編集</summary>'+post(u,action,edit+button('保存'))+'</details>'
         controls+=post(u,action+'/delete',button('削除','textbutton'))
-        rows.append([f'<span class="theme-dot theme-{e(row["theme"])}"></span> '+e(row['path']),e(KINDS[row['kind']]),e(ORG_TYPES.get(row['org_type'],'')),controls])
-    body+=panel('グループ一覧',table(['所属','階層','組織タイプ','操作'],rows))
+        rows.append([f'<span class="theme-dot theme-{e(row["theme"])}"></span> '+e(row['path']),e(KINDS[row['kind']]),e(ORG_TYPES.get(row['org_type'],'')),
+                     '表示' if row['dashboard_visible'] else '非表示',controls])
+    body+=panel('グループ一覧',table(['所属','階層','組織タイプ','ダッシュボード','操作'],rows))
     type_rows=[]
     for item in types:
         url=f'/meeting-types/{item["id"]}'
@@ -1135,8 +1287,17 @@ async def update_group(req: Request, gid: int | None=None):
         if gid is not None and not old:
             raise HTTPException(404,'グループが見つかりません。')
         kind=old['kind'] if old else val(f,'kind')
-        write_group(c,gid,parent,kind,val(f,'name',200),val(f,'org_type'),
-                    (val(f,'color') or None) if kind=='organization' else None)
+        if old and old['parent_id']!=parent:
+            hierarchy=paths(c)
+            old_association=hierarchy[gid]['association_id']
+            new_association=hierarchy.get(parent,{}).get('association_id')
+            if kind not in ('association','federation') and old_association!=new_association:
+                raise HTTPException(409,'組合をまたぐグループの移動はできません。')
+        group=write_group(c,gid,parent,kind,val(f,'name',200),val(f,'org_type'),
+                          (val(f,'color') or None) if kind=='organization' else None)
+        visibility=val(f,'dashboard_visible')
+        if visibility in ('0','1'):
+            c.execute('UPDATE groups SET dashboard_visible=? WHERE id=?',(int(visibility),group))
         add_audit(c,u['username'],'group:update' if old else 'group:create')
     return redirect('/groups')
 
@@ -1201,6 +1362,8 @@ def users(req: Request):
               select_field('権限','role',USER_ROLES,role)+
               select_field('状態','active',[(1,'有効'),(0,'停止')],x['active']))
         controls='<details><summary>編集</summary>'+post(u,url,edit+button('保存'))+'</details>'
+        if x['role']!='admin':
+            controls+=f'<a href="{url}/access">所属・アクセス権</a>'
         if x['id']!=u['id']:
             controls+=post(u,url+'/delete',button('削除','textbutton'))
         rows.append([e(x['username']),e(dict(USER_ROLES)[role]),'有効' if x['active'] else '停止',controls])
@@ -1248,3 +1411,120 @@ async def delete_user(uid: int, req: Request):
             raise HTTPException(404,'ユーザーが見つかりません。')
         add_audit(c,u['username'],'user:delete')
     return redirect('/users')
+
+
+GROUP_MODES = [('read','閲覧のみ'),('update','閲覧・更新'),('deny','アクセスなし')]
+GROUP_ASSETS = [('drafts','作成途中の議事録・資料'),('transcript','文字起こし'),('audio','音声'),('documents','登録資料・添付')]
+
+
+@app.get('/users/{uid}/access')
+def user_access(uid: int, req: Request):
+    u=auth(req,True)
+    with db() as c:
+        account=c.execute('SELECT username,role,read_only FROM users WHERE id=?',(uid,)).fetchone()
+        hierarchy=paths(c)
+        grants=c.execute('SELECT * FROM group_access WHERE user_id=? ORDER BY group_id',(uid,)).fetchall()
+    if not account or account['role']=='admin':
+        raise HTTPException(404,'所属設定の対象ユーザーが見つかりません。')
+    options=sorted(((gid,row['path']) for gid,row in hierarchy.items() if row['kind']!='federation'),
+                   key=lambda item:item[1])
+    url=f'/users/{uid}/access'
+    rows=[]
+    for grant in grants:
+        flags='、'.join(label for key,label in GROUP_ASSETS if grant[key])
+        remove=post(u,f'{url}/{grant["group_id"]}/delete',button('割り当て解除','textbutton'))
+        rows.append([e(hierarchy[grant['group_id']]['path']),e(dict(GROUP_MODES)[grant['mode']]),e(flags),remove])
+    entry=select_field('所属グループ','group_id',options,empty='グループを選択')
+    entry+=select_field('操作範囲','mode',GROUP_MODES)
+    entry+=''.join(f'<label class="check"><input type="checkbox" name="{key}" value="1">{label}</label>'
+                   for key,label in GROUP_ASSETS)
+    note=('<p class="muted">既定はアクセスなしです。最も近いグループの設定を下位に適用します。'
+          '閲覧許可には正式議事録が含まれます。更新を許可すると作成途中の議事録も閲覧できます。'
+          '作成途中の登録資料には登録資料の閲覧権限も必要です。</p>')
+    if account['read_only']:
+        note+='<p class="muted">このアカウントに設定した閲覧者ロールが、グループ設定より優先されます。</p>'
+    body=panel('所属グループの追加・変更',note+post(u,url,entry+button('保存')))
+    body+=panel('割り当て済み',table(['グループ','操作範囲','追加の閲覧権限','操作'],rows))
+    return page('所属・アクセス権 · '+account['username'],body,u)
+
+
+@app.post('/users/{uid}/access')
+async def update_user_access(uid: int, req: Request):
+    u,f=await form(req,True)
+    group=int(val(f,'group_id'))
+    mode=val(f,'mode')
+    if mode not in dict(GROUP_MODES):
+        raise HTTPException(400,'操作範囲を選択してください。')
+    flags=[int(mode!='deny' and val(f,key)=='1') for key,_ in GROUP_ASSETS]
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        account=c.execute("SELECT role FROM users WHERE id=?",(uid,)).fetchone()
+        if not account or account['role']=='admin':
+            raise HTTPException(404,'所属設定の対象ユーザーが見つかりません。')
+        if not c.execute("SELECT 1 FROM groups WHERE id=? AND kind!='federation'",(group,)).fetchone():
+            raise HTTPException(400,'所属グループを選択してください。')
+        c.execute("""INSERT INTO group_access(user_id,group_id,mode,drafts,transcript,audio,documents)
+                     VALUES (?,?,?,?,?,?,?)
+                     ON CONFLICT(user_id,group_id) DO UPDATE SET mode=excluded.mode,drafts=excluded.drafts,
+                     transcript=excluded.transcript,audio=excluded.audio,documents=excluded.documents""",
+                  (uid,group,mode,*flags))
+        add_audit(c,u['username'],f'user:access:{uid}:{group}:{mode}')
+    return redirect(f'/users/{uid}/access')
+
+
+@app.post('/users/{uid}/access/{group}/delete')
+async def delete_user_access(uid: int, group: int, req: Request):
+    u,_=await form(req,True)
+    with db() as c:
+        c.execute('DELETE FROM group_access WHERE user_id=? AND group_id=?',(uid,group))
+        add_audit(c,u['username'],f'user:access:remove:{uid}:{group}')
+    return redirect(f'/users/{uid}/access')
+
+
+def inquiry_page(u, associations, question='', association=None, answers=None):
+    fields=select_field('対象の組合','association_id',associations,association,'閲覧できる組合すべて')
+    fields+=area('質問','question',question,4)
+    note='<p class="muted">閲覧できる登録資料と議事録から、質問に関連する記載を出典付きで探します。</p>'
+    body=panel('質問する',note+post(u,'/inquiry',fields+button('資料から回答を探す')))
+    if answers is not None:
+        if answers:
+            results=''.join(f'<article class="question"><a href="{e(row["href"])}">{e(row["title"])}</a>'
+                            f'<small>{e(row["label"])}</small><p>{e(row["text"])}</p></article>' for row in answers)
+        else:
+            results='<p>閲覧できる資料から、質問に答えられる記載を確認できませんでした。</p>'
+        body+=panel('資料に基づく回答',f'<div class="inquiry-results">{results}</div>')
+    return page('問い合わせ',body,u)
+
+
+def inquiry_associations(access):
+    return sorted(((gid,access.groups[gid]['name']) for gid in access.navigation_groups()
+                   if access.groups[gid]['kind']=='association'),key=lambda value:value[1])
+
+
+@app.get('/inquiry')
+def show_inquiry(req: Request):
+    u=auth(req)
+    with db() as c:
+        associations=inquiry_associations(Access(c,u))
+    return inquiry_page(u,associations)
+
+
+@app.post('/inquiry')
+async def ask_inquiry(req: Request):
+    u,f=await form(req,personal=True)
+    question=val(f,'question',600)
+    if not question:
+        raise HTTPException(400,'質問を入力してください。')
+    association=int(val(f,'association_id')) if val(f,'association_id') else None
+    associations,answers=await run_in_threadpool(search_inquiry,u,question,association)
+    return inquiry_page(u,associations,question,association,answers)
+
+
+def search_inquiry(u,question,association):
+    with db() as c:
+        c.execute('BEGIN')
+        access=Access(c,u)
+        associations=inquiry_associations(access)
+        if association and association not in dict(associations):
+            raise HTTPException(404,'対象の組合が見つかりません。')
+        return associations,find_answers(c,access,question,association)

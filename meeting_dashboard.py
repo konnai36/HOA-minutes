@@ -20,9 +20,10 @@ def load_meetings(c, user_id, meeting_id=None):
                    MAX(CASE WHEN source='訂正版開始' THEN number END) AS reopen_number
               FROM versions GROUP BY meeting_id
         )
-        SELECT m.id,m.title,m.date,m.start,m.end,m.status,m.updated,m.audio,m.audio_name,m.duration,
+        SELECT m.id,m.title,m.date,m.start,m.end,m.status,m.updated,m.audio,m.audio_name,m.duration,m.committee_id,
                LENGTH(m.transcript) AS transcript_chars, m.group_id, c.group_id AS roster_group,
                t.name AS meeting_type, v.id AS version_id, v.official, LENGTH(v.content) AS minutes_chars,
+               published.id AS public_version_id,LENGTH(published.content) AS public_minutes_chars,
                COALESCE(edits.edit_number,0)>COALESCE(edits.reopen_number,0) AS revised,
                (fav.meeting_id IS NOT NULL) AS favorite, COALESCE(costs.usage_rows,0) AS usage_rows,
                COALESCE(costs.usd,0) AS usd, COALESCE(costs.audio_usd,0) AS audio_usd,
@@ -34,6 +35,8 @@ def load_meetings(c, user_id, meeting_id=None):
           LEFT JOIN meeting_types t ON t.id=m.type_id
           LEFT JOIN versions v ON v.id=(SELECT x.id FROM versions x WHERE x.meeting_id=m.id
                                       ORDER BY x.number DESC LIMIT 1)
+          LEFT JOIN versions published ON published.id=(SELECT x.id FROM versions x WHERE x.meeting_id=m.id
+                                      AND x.official=1 ORDER BY x.number DESC LIMIT 1)
           LEFT JOIN edits ON edits.meeting_id=m.id
           LEFT JOIN meeting_favorites fav ON fav.meeting_id=m.id AND fav.user_id=?
           LEFT JOIN costs ON costs.meeting_id=m.id
@@ -91,7 +94,7 @@ def group_tree(meetings, hierarchy, default_group):
     children = defaultdict(dict)
     totals = defaultdict(int)
     for meeting in meetings:
-        group = meeting['group_id'] or meeting['roster_group'] or default_group
+        group = meeting.get('display_group', meeting['group_id'] or meeting['roster_group'] or default_group)
         by_group[group].append(meeting)
         while group is not None:
             parent = hierarchy[group]['parent_id']
@@ -99,3 +102,23 @@ def group_tree(meetings, hierarchy, default_group):
             totals[group] += 1
             group = parent
     return by_group, children, totals
+
+
+def redact_meeting(row, access):
+    item = dict(row)
+    scope = access.meeting_group(item)
+    rights = access.rights(scope)
+    if not rights.read or (not rights.drafts and not item['public_version_id']):
+        return None
+    if not rights.drafts:
+        item.update(status='submitted',version_id=item['public_version_id'],official=1,
+                    minutes_chars=item['public_minutes_chars'],revised=False)
+    if not rights.audio:
+        item.update(audio='',audio_name='',duration=0)
+    if not rights.transcript:
+        item['transcript_chars']=0
+    if not rights.update:
+        item.update(usage_rows=0,usd=0)
+    item['rights']=rights
+    item['scope']=scope
+    return item

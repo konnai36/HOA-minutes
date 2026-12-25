@@ -148,9 +148,10 @@ def save_document(c, association, path, kind, content, meeting=None):
         staging=destination.with_suffix('.partial')
         shutil.copyfile(path,staging)
         staging.replace(destination)
-    c.execute("""INSERT INTO documents(title,kind,filename,path,content,created,association_id,meeting_id)
-                 VALUES (?,?,?,?,?,?,?,?)""",
-              (path.stem,kind,path.name,relative,content[:300000],time.time(),association,meeting))
+    c.execute("""INSERT INTO documents(title,kind,filename,path,content,created,association_id,meeting_id,visibility)
+                 VALUES (?,?,?,?,?,?,?,?,?)""",
+              (path.stem,kind,path.name,relative,content[:300000],time.time(),association,meeting,
+               'draft' if meeting is not None and kind!='過去議事録（確定版）' else 'shared'))
     return True
 
 

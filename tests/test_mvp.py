@@ -162,6 +162,9 @@ class MVP(unittest.TestCase):
                 self.assertIn(item,calendar)
             self.assertNotIn("カレンダー音声試験</a>",client.get("/calendar?month=2026-11").text)
             submit("/users",{"username":"dashboard-reader","password":"test-dashboard-reader","role":"viewer"})
+            with core.db() as c:
+                reader_id=c.execute("SELECT id FROM users WHERE username='dashboard-reader'").fetchone()[0]
+            submit(f"/users/{reader_id}/access",{"group_id":term,"mode":"read"})
             with TestClient(app,follow_redirects=False) as viewer:
                 self.assertEqual(viewer.post("/login",data={"username":"dashboard-reader","password":"test-dashboard-reader"}).status_code,303)
                 favorite_token=re.search(r'name="csrf" value="([^"]+)"',viewer.get(meeting).text)[1]
@@ -180,6 +183,107 @@ class MVP(unittest.TestCase):
         self.assertEqual(day,"2026-12-24")
         self.assertEqual(effective_rate({"fx_mode":"auto","ecb_rate":rate,"yen_per_usd":"150"}),162)
         self.assertEqual(effective_rate({"fx_mode":"manual","ecb_rate":rate,"yen_per_usd":"150"}),150)
+
+    def test_group_access_and_inquiry_isolation(self):
+        from groups import ensure_group
+        with TestClient(app,follow_redirects=False) as admin:
+            self.assertEqual(admin.post("/login",data={"username":"admin","password":"test-only-local-password"}).status_code,303)
+            token=re.search(r'name="csrf" value="([^"]+)"',admin.get("/").text)[1]
+
+            def admin_post(path, **fields):
+                response=admin.post(path,data={"csrf":token,**fields})
+                self.assertEqual(response.status_code,303,response.text[:250])
+                return response.headers["location"]
+
+            with core.db() as c:
+                federation=ensure_group(c,None,"federation","分離試験連合")
+                first=ensure_group(c,federation,"association","分離試験第一組合")
+                other=ensure_group(c,federation,"association","分離試験第二組合")
+                scope=ensure_group(c,first,"organization","表示切替試験委員会","standing")
+                sibling=ensure_group(c,first,"organization","非所属試験委員会","standing")
+                c.execute("UPDATE groups SET dashboard_visible=0 WHERE id=?",(scope,))
+            meeting=admin_post("/new",group_id=scope,title="権限分離試験会議",date="2026-12-25",start="10:00",end="11:00")
+            mid=int(meeting.rsplit("/",1)[1])
+            admin_post(meeting+"/manual",content="修繕特殊識別子 作成途中だけの本文")
+            with core.db() as c:
+                draft=core.current_version(c,mid)["id"]
+                c.execute("UPDATE meetings SET audio='audio/access-fixture.mp3',transcript='原文専用の文字列' WHERE id=?",(mid,))
+            (core.DATA/"audio/access-fixture.mp3").write_bytes(b"Authorization fixture only")
+            admin_post(meeting+"/review",version=draft,content="修繕特殊識別子 公開議事録の根拠",action="submit",confirm="yes")
+            with core.db() as c:
+                official=core.current_version(c,mid)["id"]
+                source_ids=[]
+                for group,association,visibility,label in (
+                    (scope,first,"shared","自分の組合の根拠"),
+                    (scope,first,"draft","作成途中文書専用"),
+                    (sibling,first,"shared","同じ組合の別委員会専用"),
+                    (other,other,"shared","別組合秘密専用"),
+                ):
+                    filename=f"access-fixture-{group}-{visibility}.txt"
+                    (core.DATA/"documents"/filename).write_text("修繕特殊識別子 "+label)
+                    source_ids.append(c.execute("""INSERT INTO documents(title,kind,filename,path,content,created,group_id,association_id,visibility)
+                                                   VALUES (?,'試験',?,?,?,0,?,?,?)""",
+                                                (label,filename,"documents/"+filename,"修繕特殊識別子 "+label,
+                                                 group,association,visibility)).lastrowid)
+            admin_post("/users",username="scope-reader",role="viewer",password="scope-reader-password")
+            admin_post("/users",username="scope-editor",role="editor",password="scope-editor-password")
+            with core.db() as c:
+                reader=c.execute("SELECT id FROM users WHERE username='scope-reader'").fetchone()[0]
+                editor=c.execute("SELECT id FROM users WHERE username='scope-editor'").fetchone()[0]
+            admin_post(f"/users/{reader}/access",group_id=scope,mode="read",documents="1")
+            admin_post(f"/users/{editor}/access",group_id=first,mode="update",documents="1",transcript="1",audio="1")
+            admin_post(f"/users/{editor}/access",group_id=sibling,mode="deny")
+
+            with TestClient(app,follow_redirects=False) as read_client:
+                self.assertEqual(read_client.post("/login",data={"username":"scope-reader","password":"scope-reader-password"}).status_code,303)
+                reader_token=re.search(r'name="csrf" value="([^"]+)"',read_client.get("/inquiry").text)[1]
+                def ask(**fields):
+                    return read_client.post("/inquiry",data={"csrf":reader_token,"question":"修繕特殊識別子",**fields})
+                self.assertNotIn("表示切替試験委員会",read_client.get("/").text)
+                self.assertIn("権限分離試験会議",read_client.get("/").text)
+                self.assertEqual(read_client.get(f"/version/{official}/md").status_code,200)
+                for path in (meeting+"/audio",meeting+"/transcript",f"/version/{draft}/docx"):
+                    self.assertEqual(read_client.get(path).status_code,403)
+                self.assertEqual(read_client.get(f"/knowledge/document/{source_ids[0]}").status_code,200)
+                for did in source_ids[1:]:
+                    self.assertEqual(read_client.get(f"/knowledge/document/{did}").status_code,404)
+                answer=ask()
+                self.assertEqual(answer.status_code,200)
+                self.assertIn("自分の組合の根拠",answer.text)
+                self.assertIn("公開議事録の根拠",answer.text)
+                for secret in ("別組合秘密専用","同じ組合の別委員会専用","作成途中文書専用","作成途中だけの本文","原文専用の文字列"):
+                    self.assertNotIn(secret,answer.text)
+                self.assertEqual(ask(association_id=other).status_code,404)
+                self.assertEqual(read_client.get("/knowledge/dictionary.csv").status_code,403)
+                admin_post(f"/users/{reader}/access/{scope}/delete")
+                self.assertEqual(read_client.get(meeting).status_code,404)
+                self.assertNotIn("自分の組合の根拠",ask().text)
+
+            with TestClient(app,follow_redirects=False) as edit_client:
+                self.assertEqual(edit_client.post("/login",data={"username":"scope-editor","password":"scope-editor-password"}).status_code,303)
+                editor_token=re.search(r'name="csrf" value="([^"]+)"',edit_client.get(meeting).text)[1]
+                self.assertEqual(edit_client.get(meeting+"/audio").status_code,200)
+                self.assertEqual(edit_client.get(meeting+"/transcript").status_code,200)
+                self.assertEqual(edit_client.get(f"/knowledge/document/{source_ids[2]}").status_code,404)
+                self.assertEqual(edit_client.post(meeting+"/meta",data={"csrf":editor_token,"notes":"禁止"}).status_code,409)
+                self.assertEqual(edit_client.post(meeting+"/placement",data={"csrf":editor_token,"group_id":scope}).status_code,409)
+                self.assertEqual(edit_client.post("/new",data={"csrf":editor_token,"group_id":other,"title":"禁止","date":"2026-12-25","start":"10:00","end":"11:00"}).status_code,403)
+                admin_post(meeting+"/reopen",reason="訂正版試験")
+                self.assertEqual(edit_client.post(meeting+"/meta",data={"csrf":editor_token,"notes":"訂正版のみ更新"}).status_code,303)
+                self.assertEqual(edit_client.get(f"/version/{official}/md").text,"修繕特殊識別子 公開議事録の根拠")
+                with core.db() as c:
+                    revised=core.current_version(c,mid)["id"]
+                response=edit_client.post(meeting+"/review",data={"csrf":editor_token,"version":revised,
+                             "content":"訂正版の確認","action":"revise","consent":"yes"})
+                self.assertEqual(response.status_code,303)
+                pending=worker.claim()
+                self.assertEqual(pending["meeting_id"],mid)
+                admin_post(f"/users/{editor}/access/{first}/delete")
+                with patch.object(worker,"api_post") as provider:
+                    worker.process(pending)
+                    provider.assert_not_called()
+                with core.db() as c:
+                    self.assertEqual(c.execute("SELECT state FROM jobs WHERE id=?",(pending["id"],)).fetchone()[0],"failed")
 
     def test_dictionary_engine(self):
         from dictionary_engine import record_candidates,confirm_from_official,learn_explicit,remove_active,export_csv,parse_csv
@@ -302,6 +406,7 @@ class MVP(unittest.TestCase):
             submit("/users",username="viewer-test",role="viewer",password="test-viewer-password")
             with core.db() as c:
                 uid=c.execute("SELECT id FROM users WHERE username='viewer-test'").fetchone()[0]
+            submit(f"/users/{uid}/access",group_id=term,mode="read",drafts="1")
             with TestClient(app,follow_redirects=False) as viewer:
                 self.assertEqual(viewer.post("/login",data={"username":"viewer-test","password":"test-viewer-password"}).status_code,303)
                 self.assertEqual(viewer.get(meeting).status_code,200)

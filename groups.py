@@ -33,6 +33,9 @@ def migrate(c):
     c.execute("CREATE TABLE IF NOT EXISTS meeting_types (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
     c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     for table, column, definition in (
+        ('groups', 'dashboard_visible', 'INTEGER NOT NULL DEFAULT 1'),
+        ('documents', 'group_id', 'INTEGER REFERENCES groups(id)'),
+        ('documents', 'visibility', "TEXT NOT NULL DEFAULT 'shared'"),
         ('groups', 'color', "TEXT NOT NULL DEFAULT 'slate'"),
         ('meetings', 'group_id', 'INTEGER REFERENCES groups(id)'),
         ('meetings', 'audio_name', "TEXT NOT NULL DEFAULT ''"),
@@ -50,6 +53,16 @@ def migrate(c):
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
         PRIMARY KEY(user_id,meeting_id))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS group_access (
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL CHECK(mode IN ('deny','read','update')),
+        drafts INTEGER NOT NULL DEFAULT 0, transcript INTEGER NOT NULL DEFAULT 0,
+        audio INTEGER NOT NULL DEFAULT 0, documents INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(user_id,group_id))""")
+    if c.execute("INSERT OR IGNORE INTO settings VALUES ('group_acl_version','1')").rowcount:
+        c.execute("""UPDATE documents SET visibility='draft'
+                     WHERE meeting_id IS NOT NULL AND kind!='過去議事録（確定版）'""")
     if not c.execute("SELECT 1 FROM settings WHERE key='default_association'").fetchone():
         federation = ensure_group(c, None, 'federation', '未所属')
         association = ensure_group(c, federation, 'association', os.getenv('HOA_ORGANIZATION', 'HOA-minutes'))

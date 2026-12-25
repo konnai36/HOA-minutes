@@ -71,3 +71,5 @@
   .dashboard-filters{grid-template-columns:1fr}
 }
 .calendar-legend{display:flex;flex-wrap:wrap;gap:6px 16px;list-style:none;padding:0;margin:10px 0;color:#53657c;font-size:13px}
+.inquiry-results{display:grid;gap:12px}
+.inquiry-results .question p{overflow-wrap:anywhere}

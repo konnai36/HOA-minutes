@@ -11,6 +11,7 @@ from contextlib import contextmanager
 import difflib
 from dictionary_engine import rank_dictionary
 from groups import association_for, migrate, settings
+from access import Access, may_process, visible_documents
 from pathlib import Path
 
 os.umask(0o077)
@@ -197,6 +198,39 @@ def reference_context(c, meeting, document_ids=None, official_ids=None):
             for x in chunks[:20]]
 
 
+def job_access(c, meeting, snapshot, kind):
+    if 'user_id' in snapshot:
+        account=c.execute('SELECT id,role,read_only FROM users WHERE id=? AND active=1',
+                          (snapshot['user_id'],)).fetchone()
+    else:
+        account=c.execute('SELECT id,role,read_only FROM users WHERE username=? AND active=1',
+                          (snapshot['user'],)).fetchone()
+    if not account:
+        raise RuntimeError('実行ユーザーのアクセス権がありません。')
+    access=Access(c,account)
+    if not may_process(access,meeting,kind):
+        raise RuntimeError('会議または処理対象データへのアクセス権がありません。')
+    return access
+
+
+def allowed_job_sources(c, meeting, access):
+    scope=access.meeting_group(meeting)
+    ancestry=set(access.ancestors(scope))
+    association=access.groups[scope]['association_id']
+    documents=[row['id'] for row in visible_documents(c,access)
+               if row['association_id']==association and row['visibility']=='shared'
+               and (row['meeting_id'] is None or row['meeting_id']==meeting['id'])
+               and access.document_group(row,meeting if row['meeting_id'] else None) in ancestry]
+    minutes=[]
+    for row in c.execute("""SELECT m.*,MAX(v.id) AS version_id FROM versions v
+                            JOIN meetings m ON m.id=v.meeting_id
+                            WHERE v.official=1 AND m.id!=? GROUP BY m.id""",(meeting['id'],)):
+        group=access.meeting_group(row)
+        if group in ancestry and access.meeting(row).read:
+            minutes.append(row['version_id'])
+    return documents,minutes
+
+
 def queue(c, meeting_id, kind, user, notes="", answers=None):
     m = c.execute("SELECT * FROM meetings WHERE id=?", (meeting_id,)).fetchone()
     if not m or m["status"] in BUSY or m["status"] == "submitted":
@@ -223,16 +257,16 @@ def queue(c, meeting_id, kind, user, notes="", answers=None):
         human_edits = "\n".join(line[2:] for line in difflib.ndiff(
             prior_ai["content"].splitlines(), v["content"].splitlines()) if line.startswith("+ "))[:15000]
     relevance=" ".join((m["title"], m["attendees"], notes or m["notes"], m["transcript"][:40000]))
-    association = association_for(c, m)
-    snapshot = {"language": settings(c)["language"], "user": user, "notes": notes or m["notes"], "answers": list(history.values()), "human_edits": human_edits,
-                "base_version": v["number"] if v else None,
-                "base_content": v["content"] if v else "",
-                "dictionary": rank_dictionary(c.execute("SELECT * FROM dictionary").fetchall(), relevance, 2000),
-                "document_ids": [x["id"] for x in c.execute("SELECT id FROM documents WHERE association_id=? ORDER BY id", (association,))],
-                "official_ids": [x["version_id"] for x in c.execute("""SELECT m.*,MAX(v.id) AS version_id FROM versions v
-                                    JOIN meetings m ON m.id=v.meeting_id
-                                    WHERE v.official=1 AND m.status='submitted' AND m.id!=?
-                                    GROUP BY m.id""", (meeting_id,)) if association_for(c, x) == association]}
+    access=job_access(c,m,{"user":user},kind)
+    association=association_for(c,m)
+    documents,minutes=allowed_job_sources(c,m,access)
+    dictionary=[]
+    if access.admin and association==access.default_group:
+        dictionary=rank_dictionary(c.execute("SELECT * FROM dictionary").fetchall(),relevance,2000)
+    snapshot={"language":settings(c)["language"],"user":user,"user_id":access.user['id'],
+              "notes":notes or m["notes"],"answers":list(history.values()),"human_edits":human_edits,
+              "base_version":v["number"] if v else None,"base_content":v["content"] if v else "",
+              "dictionary":dictionary,"document_ids":documents,"official_ids":minutes}
     c.execute("INSERT INTO jobs(meeting_id,kind,snapshot,created) VALUES(?,?,?,?)",
               (meeting_id, kind, json.dumps(snapshot, ensure_ascii=False), time.time()))
     c.execute("UPDATE meetings SET status='queued',progress='ワーカーの開始待ち',error='',updated=? WHERE id=?",
