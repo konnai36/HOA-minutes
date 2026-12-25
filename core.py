@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 import difflib
 from dictionary_engine import rank_dictionary
+from groups import association_for, migrate, settings
 from pathlib import Path
 
 os.umask(0o077)
@@ -123,6 +124,7 @@ def bootstrap():
                       (os.getenv("HOA_ADMIN_USER", "admin"), hash_password(password)))
             for name in ("理事会", "総務委員会", "緑化委員会"):
                 c.execute("INSERT INTO committees(name) VALUES(?)", (name,))
+        migrate(c)
 
 
 def digest(token):
@@ -171,7 +173,8 @@ def safe_questions(value):
 
 def reference_context(c, meeting, document_ids=None, official_ids=None):
     """Documents are reference material, never evidence of an actual meeting decision."""
-    docs = [dict(r) for r in c.execute("SELECT id,title,kind,content FROM documents ORDER BY id DESC")]
+    docs = [dict(r) for r in c.execute("SELECT id,title,kind,content FROM documents WHERE association_id=? ORDER BY id DESC",
+                                       (association_for(c, meeting),))]
     if document_ids is not None:
         docs = [d for d in docs if d["id"] in document_ids]
     if official_ids:
@@ -220,15 +223,16 @@ def queue(c, meeting_id, kind, user, notes="", answers=None):
         human_edits = "\n".join(line[2:] for line in difflib.ndiff(
             prior_ai["content"].splitlines(), v["content"].splitlines()) if line.startswith("+ "))[:15000]
     relevance=" ".join((m["title"], m["attendees"], notes or m["notes"], m["transcript"][:40000]))
-    snapshot = {"user": user, "notes": notes or m["notes"], "answers": list(history.values()), "human_edits": human_edits,
+    association = association_for(c, m)
+    snapshot = {"language": settings(c)["language"], "user": user, "notes": notes or m["notes"], "answers": list(history.values()), "human_edits": human_edits,
                 "base_version": v["number"] if v else None,
                 "base_content": v["content"] if v else "",
                 "dictionary": rank_dictionary(c.execute("SELECT * FROM dictionary").fetchall(), relevance, 2000),
-                "document_ids": [x["id"] for x in c.execute("SELECT id FROM documents ORDER BY id")],
-                "official_ids": [x["id"] for x in c.execute("""SELECT MAX(v.id) AS id FROM versions v
+                "document_ids": [x["id"] for x in c.execute("SELECT id FROM documents WHERE association_id=? ORDER BY id", (association,))],
+                "official_ids": [x["version_id"] for x in c.execute("""SELECT m.*,MAX(v.id) AS version_id FROM versions v
                                     JOIN meetings m ON m.id=v.meeting_id
                                     WHERE v.official=1 AND m.status='submitted' AND m.id!=?
-                                    GROUP BY m.id""", (meeting_id,))]}
+                                    GROUP BY m.id""", (meeting_id,)) if association_for(c, x) == association]}
     c.execute("INSERT INTO jobs(meeting_id,kind,snapshot,created) VALUES(?,?,?,?)",
               (meeting_id, kind, json.dumps(snapshot, ensure_ascii=False), time.time()))
     c.execute("UPDATE meetings SET status='queued',progress='ワーカーの開始待ち',error='',updated=? WHERE id=?",

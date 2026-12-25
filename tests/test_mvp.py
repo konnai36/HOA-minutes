@@ -190,6 +190,66 @@ class MVP(unittest.TestCase):
             self.assertEqual([(r["stage"],r["usd"]) for r in records],[("transcribe_local",0),("minutes_local",0)])
         self.assertFalse(list((core.DATA/"work").glob("**/*.wav")))
 
+    def test_group_settings_and_viewer_permissions(self):
+        with TestClient(app,follow_redirects=False) as client:
+            credentials={"username":"admin","password":"test-only-local-password"}
+            self.assertEqual(client.post("/login",data=credentials).status_code,303)
+            token=re.search(r'name="csrf" value="([^"]+)"',client.get("/groups").text)[1]
+
+            def submit(url, expected=303, **fields):
+                response=client.post(url,data={"csrf":token,**fields})
+                self.assertEqual(response.status_code,expected,response.text[:500])
+                return response
+
+            submit("/settings",currency="JPY",language="en",yen_per_usd="155")
+            self.assertIn('lang="en"',client.get("/").text)
+            self.assertIn("¥",client.get("/").text)
+            submit("/groups",kind="federation",name="試験連合")
+            with core.db() as c:
+                federation=c.execute("SELECT id FROM groups WHERE name='試験連合'").fetchone()[0]
+            submit("/groups",kind="association",parent=federation,name="試験組合")
+            with core.db() as c:
+                association=c.execute("SELECT id FROM groups WHERE name='試験組合'").fetchone()[0]
+            submit("/groups",kind="organization",parent=association,name="試験理事会",org_type="board")
+            submit("/groups",400,kind="organization",parent=association,name="重複理事会",org_type="board")
+            submit(f"/groups/{association}/delete",409)
+            with core.db() as c:
+                organization=c.execute("SELECT id FROM groups WHERE name='試験理事会'").fetchone()[0]
+            submit("/groups",kind="suborganization",parent=organization,name="試験小組織")
+            with core.db() as c:
+                subgroup=c.execute("SELECT id FROM groups WHERE name='試験小組織'").fetchone()[0]
+            submit("/groups",kind="term",parent=subgroup,name="試験第1期")
+            submit("/meeting-types",name="試験会議タイプ")
+            with core.db() as c:
+                term=c.execute("SELECT id FROM groups WHERE name='試験第1期'").fetchone()[0]
+                meeting_type=c.execute("SELECT id FROM meeting_types WHERE name='試験会議タイプ'").fetchone()[0]
+            meeting=submit("/new",title="権限試験会議",date="2026-12-25",start="10:00",end="10:30",
+                           group_id=term,type_id=meeting_type).headers["location"]
+            self.assertIn("試験第1期",client.get(meeting).text)
+            with core.db() as c:
+                c.execute("INSERT INTO documents(title,kind,filename,path,content,created,association_id) VALUES (?,?,?,?,?,?,?)",
+                          ("他組合の資料","参考資料","source.txt","documents/source.txt","参照本文",0,association))
+            submit(meeting+"/transcript",transcript="内容を確認した。")
+            submit(meeting+"/run",consent="yes")
+            with core.db() as c:
+                snapshot=json.loads(c.execute("SELECT snapshot FROM jobs WHERE meeting_id=?",(int(meeting.split("/")[-1]),)).fetchone()[0])
+                self.assertEqual(snapshot["language"],"en")
+                self.assertEqual(len(snapshot["document_ids"]),1)
+                c.execute("DELETE FROM jobs WHERE meeting_id=?",(int(meeting.split("/")[-1]),))
+                c.execute("UPDATE meetings SET status='scheduled' WHERE id=?",(int(meeting.split("/")[-1]),))
+            submit("/users",username="viewer-test",role="viewer",password="test-viewer-password")
+            with core.db() as c:
+                uid=c.execute("SELECT id FROM users WHERE username='viewer-test'").fetchone()[0]
+            with TestClient(app,follow_redirects=False) as viewer:
+                self.assertEqual(viewer.post("/login",data={"username":"viewer-test","password":"test-viewer-password"}).status_code,303)
+                self.assertEqual(viewer.get(meeting).status_code,200)
+                self.assertEqual(viewer.get("/groups").status_code,403)
+                self.assertEqual(viewer.post(meeting+"/meta",data={"notes":"拒否される"}).status_code,403)
+                submit(f"/users/{uid}",username="viewer-test",role="editor",active="0",password="")
+                self.assertEqual(viewer.get(meeting).status_code,303)
+            submit(f"/users/{uid}/delete")
+            submit("/settings",currency="JPY",language="ja",yen_per_usd="150")
+
     def test_question_order(self):
         q=core.safe_questions([{"priority":3,"question":"low"},{"priority":1,"question":"high"},{"priority":2,"question":"medium"}])
         self.assertEqual([x["priority"] for x in q],[1,2,3])
