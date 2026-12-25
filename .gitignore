@@ -1,0 +1,11 @@
+.env
+data/
+*.sqlite*
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+*.mp3
+*.wav
+*.m4a
+*.log
