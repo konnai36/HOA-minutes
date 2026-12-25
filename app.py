@@ -26,7 +26,7 @@ async def lifespan(app):
     bootstrap()
     yield
 
-app = FastAPI(title="HOA-minutes", version="0.2.0", lifespan=lifespan,
+app = FastAPI(title="HOA-minutes", version="0.3.0", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 ORG=os.getenv("HOA_ORGANIZATION","HOA-minutes")
@@ -120,7 +120,7 @@ def page(title,body,user=None,refresh=False):
     brand='<a class="brand" href="/">HOA<span>–minutes</span></a>'
     shell=(f'<aside>{brand}<div class="org">{e(ORG)}</div><nav>{nav}</nav>'
            f'<div class="sidebottom"><span>{e(user["username"])}</span>{post(user,"/logout",button("ログアウト","textbutton"))}</div></aside>'
-           f'<main><header><h1>{e(title)}</h1><span class="version">v0.2.0 · MVP</span></header>{body}</main>') if user else f'<main class="login">{brand}<h1>{e(title)}</h1>{body}</main>'
+           f'<main><header><h1>{e(title)}</h1><span class="version">v0.3.0 · MVP</span></header>{body}</main>') if user else f'<main class="login">{brand}<h1>{e(title)}</h1>{body}</main>'
     return HTMLResponse(f'''<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{e(title)} | HOA-minutes</title><link rel="stylesheet" href="/static/style.css">{"<meta http-equiv='refresh' content='6'>" if refresh else ""}</head><body>{shell}</body></html>''')
 
@@ -270,7 +270,10 @@ async def save_upload(upload,sub,extensions,max_bytes):
     except Exception:
         path.unlink(missing_ok=True); raise
 
-CONSENT='<label class="check consent"><input type="checkbox" name="consent" value="yes">会議情報・音声・関連資料を設定された外部AIへ送信することを確認しました。</label>'
+AUDIO_ENGINE="command" if os.getenv("HOA_TRANSCRIBE_COMMAND","").strip() else os.getenv("HOA_AUDIO_PROVIDER","openai")
+TEXT_ENGINE=os.getenv("HOA_TEXT_PROVIDER","openai")
+CONSENT=('<p class="muted">文字起こし: '+e(AUDIO_ENGINE)+' · 議事録: '+e(TEXT_ENGINE)+'</p>'
+         '<label class="check consent"><input type="checkbox" name="consent" value="yes">会議情報・音声・関連資料を設定されたAI処理環境（外部APIまたはローカル）へ送信することを確認しました。</label>')
 
 @app.get("/meeting/{mid}")
 def meeting_view(mid:int,req:Request):
@@ -394,7 +397,7 @@ def transcript_download(mid:int,req:Request):
 async def run(mid:int,req:Request):
     u,f=await form(req)
     if val(f,"consent")!="yes":
-        raise HTTPException(400,"外部AIへの送信確認が必要です。")
+        raise HTTPException(400,"AI処理環境への送信確認が必要です。")
     with db() as c:
         c.execute("BEGIN IMMEDIATE"); get_meeting(c,mid)
         if current_version(c,mid):
@@ -423,7 +426,7 @@ async def review(mid:int,req:Request):
     if not content or action not in ("save","revise","submit"):
         raise HTTPException(400,"入力と操作を確認してください。")
     if action=="revise" and val(f,"consent")!="yes":
-        raise HTTPException(400,"外部AI送信の確認が必要です。")
+        raise HTTPException(400,"AI処理環境への送信確認が必要です。")
     if action=="submit" and val(f,"confirm")!="yes":
         raise HTTPException(400,"正式版提出の確認が必要です。")
     with db() as c:

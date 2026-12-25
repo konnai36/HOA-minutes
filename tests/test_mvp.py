@@ -14,6 +14,8 @@ os.environ["HOA_DATA_DIR"]=TMP.name
 os.environ["HOA_ADMIN_PASSWORD"]="test-only-local-password"
 os.environ["HOA_ADMIN_USER"]="admin"
 os.environ["HOA_COOKIE_SECURE"]="0"
+os.environ["HOA_AUDIO_PROVIDER"]="openai"
+os.environ["HOA_TEXT_PROVIDER"]="openai"
 
 from fastapi.testclient import TestClient
 from app import app
@@ -78,7 +80,7 @@ class MVP(unittest.TestCase):
             with core.db() as c:
                 v=core.current_version(c,mid); first=v["id"]
                 self.assertEqual(v["number"],1)
-                self.assertEqual(c.execute("SELECT input_tokens FROM usage").fetchone()[0],300)
+                self.assertEqual(c.execute("SELECT input_tokens FROM usage WHERE stage='minutes'").fetchone()[0],300)
             submit(url+"/review",{"version":str(first),"content":"# 修正版\n決議なし。","notes":"追加メモ","q0":"成立していない。","action":"revise","consent":"yes"})
             job=worker.claim()
             snapshot=json.loads(job["snapshot"])
@@ -142,6 +144,51 @@ class MVP(unittest.TestCase):
         self.assertIn("'=formula",raw.decode("utf-8-sig"))
         self.assertEqual(parse_csv(raw)[0][0],"=formula")
         c.close()
+
+    def test_429_messages(self):
+        import httpx
+        for code in ("rate_limit_exceeded","credit_balance_exhausted","billing_not_active","api_key_spend_limit_exceeded"):
+            response=httpx.Response(429,json={"error":{"code":code,"message":"SECRET PRIVATE RESPONSE"}})
+            msg=worker.api_error(response,"/audio/transcriptions")
+            self.assertIn(code,msg)
+            self.assertIn("文字起こし",msg)
+            self.assertNotIn("SECRET",msg)
+        self.assertIn("議事録生成",worker.api_error(httpx.Response(429,text="private"),"/responses"))
+
+    def test_local_provider(self):
+        # Fake bytes and mocked conversion/HTTP, not generated audio; no model download or inference.
+        core.bootstrap()
+        mid=None
+        with core.db() as c:
+            mid=c.execute("INSERT INTO meetings(title,date,start,end,audio,created,updated) VALUES(?,'2026-12-25','10:00','10:01','audio/local-test.mp3',0,0)",("ローカル試験",)).lastrowid
+            core.queue(c,mid,"initial","admin")
+        (core.DATA/"audio/local-test.mp3").write_bytes(b"test input - not a recording")
+        job=worker.claim()
+        self.assertEqual(job["meeting_id"],mid)
+        def fake_ffmpeg(argv,**kw):
+            self.assertTrue(argv[-1].endswith(".wav"))
+            self.assertIn("pcm_s16le",argv)
+            Path(argv[-1]).write_bytes(b"test output - not a recording")
+        def fake_local(path,**kwargs):
+            if path=="/v1/audio/transcriptions":
+                self.assertEqual(kwargs["files"]["file"][2],"audio/wav")
+                self.assertEqual(kwargs["data"]["language"],"ja")
+                return {"text":"ローカル文字起こしの試験"}
+            self.assertEqual(path,"/api/chat")
+            self.assertFalse(kwargs["json"]["stream"])
+            self.assertEqual(kwargs["json"]["format"],worker.SCHEMA)
+            return {"done":True,"done_reason":"stop","prompt_eval_count":100,"eval_count":30,
+                    "message":{"content":json.dumps({"minutes":"# ローカル議事録","questions":[],"dictionary_candidates":[]},ensure_ascii=False)}}
+        with patch.object(worker,"AUDIO_PROVIDER","ollama"),patch.object(worker,"TEXT_PROVIDER","ollama"),patch.dict(os.environ,{"HOA_TRANSCRIBE_COMMAND":"","OPENAI_API_KEY":""}),patch.object(worker,"ffprobe",return_value=60),patch.object(worker.subprocess,"run",side_effect=fake_ffmpeg),patch.object(worker,"ollama_post",side_effect=fake_local) as local,patch.object(worker,"api_post") as openai:
+            worker.process(job)
+            openai.assert_not_called()
+            self.assertEqual(local.call_count,2)
+        with core.db() as c:
+            self.assertEqual(c.execute("SELECT status FROM meetings WHERE id=?",(mid,)).fetchone()[0],"review")
+            self.assertEqual(core.current_version(c,mid)["content"],"# ローカル議事録")
+            records=c.execute("SELECT stage,usd FROM usage WHERE job_id=? ORDER BY id",(job["id"],)).fetchall()
+            self.assertEqual([(r["stage"],r["usd"]) for r in records],[("transcribe_local",0),("minutes_local",0)])
+        self.assertFalse(list((core.DATA/"work").glob("**/*.wav")))
 
     def test_question_order(self):
         q=core.safe_questions([{"priority":3,"question":"low"},{"priority":1,"question":"high"},{"priority":2,"question":"medium"}])

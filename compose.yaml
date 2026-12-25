@@ -26,5 +26,17 @@ services:
       - "${HOA_STORAGE_PATH:-records}:/data"
     restart: unless-stopped
     init: true
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["local-ai"]
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_HOST: "0.0.0.0:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    restart: unless-stopped
+    init: true
+    # No published port; available only to services on the Compose network.
 volumes:
   records:
+  ollama_models:

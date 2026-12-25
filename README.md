@@ -4,7 +4,7 @@
 
 マンション・団地管理組合の会議を、録音から議事録の作成・修正・正式版保管まで一元管理するセルフホスト型システムです。組合ごとに独立したデータを保持し、規約・細則・過去の議事録・用語辞書を参照して会議を記録します。
 
-**Status: v0.2.0 MVP / 実証実験版。** 本番運用前に実際の音声、AI API、OMVの稼働・セキュリティ・バックアップを検証してください。公開リポジトリはアプリのコードのみです。会議音声、組合の文書、APIキー、実データは決してコミットしないでください。
+**Status: v0.3.0 MVP / 実証実験版。** 本番運用前に実際の音声、AI API、OMVの稼働・セキュリティ・バックアップを検証してください。公開リポジトリはアプリのコードのみです。会議音声、組合の文書、APIキー、実データは決してコミットしないでください。
 
 ## 特徴 / Features
 
@@ -18,6 +18,7 @@
 - 正式版議事録は他の会議の参照候補となり、組合の知識を蓄積
 - ログイン、管理者・編集者権限、簡易監査履歴、処理時間・トークン・推定API料金の記録
 - 音声を登録せず既存の文字起こしを入力することも可能
+- OpenAI API または任意のローカルOllama（文字起こし・議事録生成を独立選択）
 
 AIによる推測を正式な決定事項として記録しないことを重視します。AI出力は必ず人間が検証してから確定してください。
 
@@ -60,10 +61,9 @@ Browser (private) --> FastAPI web --> SQLite + local file storage
 OMVにログインしたターミナルで実行します。Docker Engine/Compose v2、外向きインターネット接続、Gitが必要です。実データはDockerの永続ボリューム、または指定したOMV上の専用ディレクトリに置きます。
 
 ```bash
-mkdir -p ~/apps
-cd ~/apps
+cd /srv
 git clone https://github.com/konnai36/HOA-minutes.git
-cd HOA-minutes
+cd /srv/HOA-minutes
 cp .env.example .env
 chmod 600 .env
 vi .env
@@ -73,7 +73,7 @@ vi .env
 
 - `HOA_ADMIN_USER` と `HOA_ADMIN_PASSWORD`（12文字以上、固有のもの。初回DB作成時にユーザー登録）
 - `HOA_ORGANIZATION`（組合名）
-- 実AI処理を行う場合は `OPENAI_API_KEY`（OpenAI APIの別課金。会議情報を送信してよいことを事前に確認）
+- OpenAIを利用する場合は `OPENAI_API_KEY`（OpenAI APIの別課金。会議情報を送信してよいことを事前に確認）。ローカルモードでは不要。
 - OMVの共有ディスクにデータを置きたい場合は `HOA_STORAGE_PATH` に専用の絶対パスを設定。先に管理者がディレクトリを作成し、UID/GID 10001のコンテナユーザーが読み書きできるようにする。既存の共有フォルダ全体をマウントしない。
 
 ```bash
@@ -94,7 +94,7 @@ ssh -L 8787:127.0.0.1:8787 root@omv
 ### 更新
 
 ```bash
-cd ~/apps/HOA-minutes
+cd /srv/HOA-minutes
 git pull --ff-only
 bash deploy.sh
 ```
@@ -130,6 +130,42 @@ uvicorn app:app --host 127.0.0.1 --port 8787
 - https://developers.openai.com/api/docs/models/gpt-transcribe
 - https://developers.openai.com/api/docs/models/gpt-6.1-terra
 - https://developers.openai.com/api/docs/guides/your-data
+
+### API課金エラー（HTTP 429）
+
+ChatGPTの月額契約とAPI課金は別です。v0.3.0から、文字起こし/議事録生成のどちらで失敗したか、既知のエラーコード（残高・レート・キー上限など）を安全に表示します。APIの応答本文やキーは表示・記録しません。OpenAIのAPI課金状況（https://platform.openai.com/settings/organization/billing/overview）、利用制限（https://platform.openai.com/settings/organization/limits）を確認してください。既に保存した文字起こし区間は再実行時に再利用します。
+
+### API利用料ゼロのローカルモード（任意・実験的）
+
+既定のOpenAI処理は変更していません。ローカルOllamaでも文字起こしと議事録生成を独立して選択できます。Ollamaが稼働し、必要な音声・テキスト対応モデルがローカルにダウンロード済みであることが前提です。GPUなしでも試せますが、CPU・RAM・モデル次第で非常に遅くなったり品質が下がったりします。電気代などは別途必要です。
+
+既存の `.env` に次を追加/変更してください。同じ設定名は重複させないでください。
+
+```dotenv
+COMPOSE_PROFILES=local-ai
+HOA_AUDIO_PROVIDER=ollama
+HOA_TEXT_PROVIDER=ollama
+HOA_OLLAMA_URL=http://ollama:11434
+HOA_OLLAMA_AUDIO_MODEL=gemma4:e2b
+HOA_OLLAMA_TEXT_MODEL=gemma4:e2b
+HOA_OLLAMA_CONTEXT=32768
+HOA_OLLAMA_OUTPUT_LIMIT=4096
+```
+
+```bash
+cd /srv/HOA-minutes
+docker compose --profile local-ai up -d ollama
+docker compose --profile local-ai exec ollama ollama pull gemma4:e2b
+bash deploy.sh
+```
+
+モデルをダウンロードするための通信とディスク容量が必要です。Ollamaコンテナはホストにポートを公開せず、`OLLAMA_NO_CLOUD=1` でクラウド機能を無効化します。これはAPI利用料ゼロの実験構成であり、現版では模擬応答による連携テストのみで、OMV・実モデルでの速度・日本語精度は未測定です。初回は1分程度の短い録音で確認してください。
+
+文字起こしはWAVに内部変換してOllamaの `/v1/audio/transcriptions` へ送り、議事録生成はローカル `/api/chat` のJSONスキーマを使用します。長い会議はローカルモデルのコンテキスト上限に達するため、短い会議でのテストから始めてください。処理の失敗で自動的に有料APIへフォールバックすることはありません。
+
+OpenAIとの混在も可能です（例えば `HOA_AUDIO_PROVIDER=ollama` と `HOA_TEXT_PROVIDER=openai`）。別PCの信頼済みローカルOllamaにも接続できます。別PCで動かす場合は `HOA_OLLAMA_URL` を専用LAN/VPN上の接続先に設定し、クラウド無効化・アクセス制限・通信保護を確認してください。Ollamaのポートをインターネットへ公開しないでください。APIキーはOllamaへ送信しません。
+
+公式仕様: https://docs.ollama.com/api/audio-transcriptions ・ https://docs.ollama.com/capabilities/structured-outputs ・ https://docs.ollama.com/faq
 
 ### GPU / 外部リソース
 
