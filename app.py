@@ -1,0 +1,590 @@
+"""Private server-rendered web application for HOA-minutes."""
+import html
+import io
+import json
+import os
+import secrets
+import sqlite3
+import time
+from datetime import date, datetime, time as clock
+from zoneinfo import ZoneInfo
+from pathlib import Path
+from uuid import uuid4
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import UploadFile
+from core import (DATA, MAX_AUDIO, STATES, BUSY, bootstrap, db, digest, check_password,
+                  hash_password, add_audit, current_version, save_version, queue, extract_document)
+
+@asynccontextmanager
+async def lifespan(app):
+    bootstrap()
+    yield
+
+app = FastAPI(title="HOA-minutes", version="0.1.0", lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+ORG=os.getenv("HOA_ORGANIZATION","HOA-minutes")
+SECURE=os.getenv("HOA_COOKIE_SECURE","0")=="1"
+COOKIE="hoa_session"
+SESSION_TIME=12*3600
+AUDIO_EXT={".mp3",".m4a",".wav",".flac",".ogg",".webm",".mp4",".mpeg",".mpga"}
+
+@app.middleware("http")
+async def headers(request, call_next):
+    if request.method=="POST":
+        try:
+            length=int(request.headers.get("content-length","0"))
+        except ValueError:
+            return Response(status_code=400)
+        if length>MAX_AUDIO+2*1024**2:
+            return Response("Upload too large",status_code=413)
+    response=await call_next(request)
+    for key,value in {
+        "X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer",
+        "X-Frame-Options":"DENY","Cache-Control":"no-store",
+        "Content-Security-Policy":"default-src 'none'; style-src 'self'; script-src 'self'; media-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    }.items():
+        response.headers[key]=value
+    if SECURE:
+        response.headers["Strict-Transport-Security"]="max-age=31536000"
+    return response
+
+def e(x):
+    return html.escape(str(x if x is not None else ""),quote=True)
+
+def redirect(path):
+    return RedirectResponse(path,status_code=303)
+
+def auth(req,admin=False):
+    token=req.cookies.get(COOKIE,"")
+    with db() as c:
+        user=c.execute("""SELECT u.id,u.username,u.role,s.csrf FROM users u JOIN sessions s ON u.id=s.user_id
+                         WHERE s.token_hash=? AND s.expires>? AND u.active=1""",
+                       (digest(token),time.time())).fetchone() if token else None
+    if not user:
+        raise HTTPException(401,"ログインしてください")
+    if admin and user["role"]!="admin":
+        raise HTTPException(403,"管理者権限が必要です")
+    return dict(user)
+
+async def form(req,admin=False):
+    user=auth(req,admin)
+    f=await req.form(max_files=1,max_fields=400)
+    if not secrets.compare_digest(str(f.get("csrf","")),user["csrf"]):
+        await f.close()
+        raise HTTPException(403,"無効なフォームです。画面を再読み込みしてください。")
+    return user,f
+
+def val(f,name,limit=1000):
+    value=f.get(name,"")
+    if not isinstance(value,str) or len(value)>limit:
+        raise HTTPException(400,f"入力が長すぎます: {name}")
+    return value.strip()
+
+def csrf(u):
+    return f'<input type="hidden" name="csrf" value="{e(u["csrf"])}">'
+
+def badge(status):
+    return f'<span class="badge {e(status)}">{e(STATES.get(status,status))}</span>'
+
+def button(label,cls="primary"):
+    return f'<button class="{cls}" type="submit">{e(label)}</button>'
+
+def field(label,name,value="",typ="text",required=False):
+    return f'<label>{e(label)}<input type="{typ}" name="{e(name)}" value="{e(value)}" {"required" if required else ""}></label>'
+
+def area(label,name,value="",rows=5):
+    return f'<label>{e(label)}<textarea name="{e(name)}" rows="{rows}">{e(value)}</textarea></label>'
+
+def post(u,action,content,multipart=False):
+    enc=' enctype="multipart/form-data"' if multipart else ''
+    return f'<form method="post" action="{action}" class="stack"{enc}>{csrf(u)}{content}</form>'
+
+def table(headers,rows):
+    return '<div class="tablewrap"><table><thead><tr>'+''.join(f'<th>{e(x)}</th>' for x in headers)+'</tr></thead><tbody>'+(''.join('<tr>'+''.join(f'<td>{x}</td>' for x in row)+'</tr>' for row in rows) or f'<tr><td colspan="{len(headers)}" class="empty">登録データはありません</td></tr>')+'</tbody></table></div>'
+
+def panel(title,body):
+    return f'<section class="panel"><div class="sectionhead"><h2>{title}</h2></div>{body}</section>'
+
+def page(title,body,user=None,refresh=False):
+    links=[("/", "会議一覧"),("/new","新規会議"),("/masters","委員会・名簿"),("/knowledge","規約・資料・辞書")]
+    if user and user["role"]=="admin":
+        links.append(("/users","ユーザー管理"))
+    nav=''.join(f'<a href="{path}">{e(label)}</a>' for path,label in links)
+    brand='<a class="brand" href="/">HOA<span>–minutes</span></a>'
+    shell=(f'<aside>{brand}<div class="org">{e(ORG)}</div><nav>{nav}</nav>'
+           f'<div class="sidebottom"><span>{e(user["username"])}</span>{post(user,"/logout",button("ログアウト","textbutton"))}</div></aside>'
+           f'<main><header><h1>{e(title)}</h1><span class="version">v0.1.0 · MVP</span></header>{body}</main>') if user else f'<main class="login">{brand}<h1>{e(title)}</h1>{body}</main>'
+    return HTMLResponse(f'''<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{e(title)} | HOA-minutes</title><link rel="stylesheet" href="/static/style.css">{"<meta http-equiv='refresh' content='6'>" if refresh else ""}</head><body>{shell}</body></html>''')
+
+@app.exception_handler(HTTPException)
+async def http_error(req,exc):
+    if exc.status_code==401:
+        return redirect("/login")
+    try:
+        user=auth(req)
+    except HTTPException:
+        user=None
+    r=page("操作できませんでした",panel("確認",f'<p>{e(exc.detail)}</p><a href="/">会議一覧に戻る</a>'),user)
+    r.status_code=exc.status_code
+    return r
+
+@app.exception_handler(ValueError)
+async def value_error(req,exc):
+    return await http_error(req,HTTPException(400,str(exc)))
+
+@app.exception_handler(sqlite3.IntegrityError)
+async def integrity_error(req,exc):
+    return await http_error(req,HTTPException(409,"名称の重複または関連情報の不整合があります。"))
+
+@app.get("/healthz")
+def health():
+    with db() as c:
+        c.execute("SELECT 1")
+    return {"status":"ok"}
+
+@app.get("/login")
+def login_view():
+    return page("ログイン",f'<p class="muted">{e(ORG)} 議事録管理</p><form class="panel stack" method="post">'+field("ユーザー名","username",required=True)+field("パスワード","password",typ="password",required=True)+button("ログイン")+'</form>')
+
+@app.post("/login")
+async def login(req:Request):
+    if req.headers.get("sec-fetch-site")=="cross-site":
+        raise HTTPException(403,"別サイトからのログインはできません。")
+    f=await req.form(max_files=0,max_fields=3)
+    username,password=val(f,"username",100),val(f,"password",300)
+    key=digest((req.client.host if req.client else "local")+"|"+username)
+    now=time.time()
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("DELETE FROM sessions WHERE expires<?",(now,))
+        c.execute("DELETE FROM login_attempts WHERE until<?",(now,))
+        attempt=c.execute("SELECT * FROM login_attempts WHERE key=?",(key,)).fetchone()
+        if attempt and attempt["count"]>=8:
+            raise HTTPException(429,"15分後にお試しください。")
+        account=c.execute("SELECT * FROM users WHERE username=? AND active=1",(username,)).fetchone()
+        valid=check_password(password,account["password"] if account else "0"*32+":"+"0"*64)
+        if not account or not valid:
+            c.execute("INSERT INTO login_attempts(key,count,until) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1",(key,now+900))
+            failed=True
+        else:
+            failed=False
+            c.execute("DELETE FROM login_attempts WHERE key=?",(key,))
+            token=secrets.token_urlsafe(32)
+            c.execute("INSERT INTO sessions VALUES(?,?,?,?)",(digest(token),account["id"],secrets.token_urlsafe(24),now+SESSION_TIME))
+    if failed:
+        r=page("ログイン",'<p class="alert">ユーザー名またはパスワードが違います。</p><a href="/login">再試行</a>')
+        r.status_code=401
+        return r
+    r=redirect("/")
+    r.set_cookie(COOKIE,token,httponly=True,secure=SECURE,samesite="strict",max_age=SESSION_TIME)
+    return r
+
+@app.post("/logout")
+async def logout(req:Request):
+    u,f=await form(req)
+    with db() as c:
+        c.execute("DELETE FROM sessions WHERE token_hash=?",(digest(req.cookies[COOKIE]),))
+    r=redirect("/login"); r.delete_cookie(COOKIE,secure=SECURE,httponly=True,samesite="strict")
+    return r
+
+@app.get("/")
+def home(req:Request):
+    u=auth(req)
+    with db() as c:
+        meetings=c.execute("SELECT m.*,c.name AS committee FROM meetings m LEFT JOIN committees c ON c.id=m.committee_id ORDER BY date DESC,id DESC").fetchall()
+        costs=c.execute("SELECT COALESCE(SUM(usd),0) FROM usage").fetchone()[0]
+    stats=[("登録会議",len(meetings)),("処理中・待機",sum(m["status"] in BUSY for m in meetings)),("確認・編集",sum(m["status"]=="review" for m in meetings)),("正式版",sum(m["status"]=="submitted" for m in meetings))]
+    body='<div class="stats">'+''.join(f'<div class="stat"><span>{l}</span><strong>{n}</strong></div>' for l,n in stats)+'</div>'
+    rows=[[f'<a class="meetinglink" href="/meeting/{m["id"]}">{e(m["title"])}</a><small>{e(m["committee"] or "その他")}</small>',e(m["date"]),badge(m["status"]),f'<a href="/meeting/{m["id"]}">開く →</a>'] for m in meetings]
+    body+=panel('会議一覧 <a class="primary" href="/new">＋ 新規会議</a>',table(["会議名","開催日","状態",""],rows))
+    body+=f'<p class="muted">記録済みAPI推定費用: USD {costs:.4f}（失敗課金・外部処理費用を除く）</p>'
+    return page("会議管理",body,u,any(m["status"] in BUSY for m in meetings))
+
+@app.get("/new")
+def new_view(req:Request):
+    u=auth(req)
+    with db() as c:
+        groups=c.execute("SELECT * FROM committees ORDER BY name").fetchall()
+        members=c.execute("SELECT m.*,c.name AS committee FROM members m JOIN committees c ON c.id=m.committee_id ORDER BY c.name,m.name").fetchall()
+    opts='<option value="">その他 / 未指定</option>'+''.join(f'<option value="{g["id"]}">{e(g["name"])}</option>' for g in groups)
+    checks=''.join(f'<label class="check"><input type="checkbox" name="member" value="{m["id"]}">{e(m["name"])} <small>{e(m["committee"])} {e(m["role"])}</small></label>' for m in members)
+    body=field("会議名","title",required=True)+f'<label>委員会・会議体<select name="committee">{opts}</select></label>'
+    body+='<div class="three">'+field("開催日","date",datetime.now(ZoneInfo(os.getenv("HOA_TIMEZONE","Asia/Tokyo"))).date().isoformat(),"date",True)+field("開始","start","","time",True)+field("終了","end","","time",True)+'</div>'
+    body+='<h2>出席者</h2><div class="checks">'+(checks or '<p class="muted">委員会・名簿から委員を事前登録できます。</p>')+'</div>'
+    body+=area("その他の出席者","attendees",rows=3)+area("オブザーバー（棟・部屋番号等）","observers",rows=2)+area("事前情報・議題・会議メモ","notes",rows=6)+button("会議を登録")
+    return page("新規会議",panel("会議情報",post(u,"/new",body)),u)
+
+@app.post("/new")
+async def new_meeting(req:Request):
+    u,f=await form(req)
+    title,dt,start,end=val(f,"title",200),val(f,"date",10),val(f,"start",5),val(f,"end",5)
+    date.fromisoformat(dt); clock.fromisoformat(start); clock.fromisoformat(end)
+    if not title or start>=end:
+        raise HTTPException(400,"会議名と開始・終了時刻を確認してください（同日内）。")
+    selected=[int(i) for i in f.getlist("member")]
+    cid=int(val(f,"committee")) if val(f,"committee") else None
+    with db() as c:
+        members=[m["name"] for m in c.execute("SELECT id,name FROM members") if m["id"] in selected]
+        attendees="\n".join(members+[val(f,"attendees",10000)]).strip()
+        mid=c.execute("INSERT INTO meetings(title,committee_id,date,start,end,attendees,observers,notes,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",(title,cid,dt,start,end,attendees,val(f,"observers",10000),val(f,"notes",30000),time.time(),time.time())).lastrowid
+        add_audit(c,u["username"],"meeting:create",mid)
+    return redirect(f"/meeting/{mid}")
+
+def get_meeting(c,mid):
+    m=c.execute("SELECT m.*,c.name AS committee FROM meetings m LEFT JOIN committees c ON c.id=m.committee_id WHERE m.id=?",(mid,)).fetchone()
+    if not m:
+        raise HTTPException(404,"会議が見つかりません。")
+    return m
+
+def ensure_edit(m):
+    if m["status"] in BUSY or m["status"]=="submitted":
+        raise HTTPException(409,"処理中または正式版のため変更できません。")
+
+async def save_upload(upload,sub,extensions,max_bytes):
+    if not isinstance(upload,UploadFile) or not upload.filename:
+        raise HTTPException(400,"ファイルを選択してください。")
+    suffix=Path(upload.filename).suffix.lower()
+    if suffix not in extensions:
+        raise HTTPException(400,"対応していないファイル形式です。")
+    relative=f"{sub}/{uuid4().hex}{suffix}"
+    path=DATA/relative
+    try:
+        size=0
+        with path.open("xb") as out:
+            while chunk:=await upload.read(1024*1024):
+                size+=len(chunk)
+                if size>max_bytes:
+                    raise HTTPException(413,"アップロード上限を超えました。")
+                out.write(chunk)
+        if not size:
+            raise HTTPException(400,"空のファイルは登録できません。")
+        return relative
+    except Exception:
+        path.unlink(missing_ok=True); raise
+
+CONSENT='<label class="check consent"><input type="checkbox" name="consent" value="yes">会議情報・音声・関連資料を設定された外部AIへ送信することを確認しました。</label>'
+
+@app.get("/meeting/{mid}")
+def meeting_view(mid:int,req:Request):
+    u=auth(req); url=f"/meeting/{mid}"
+    with db() as c:
+        m=get_meeting(c,mid); v=current_version(c,mid)
+        versions=c.execute("SELECT * FROM versions WHERE meeting_id=? ORDER BY number DESC",(mid,)).fetchall()
+        jobs=c.execute("""SELECT j.*,COALESCE(SUM(u.usd),0) AS usd,COALESCE(SUM(u.input_tokens),0) AS inp,COALESCE(SUM(u.output_tokens),0) AS oup FROM jobs j LEFT JOIN usage u ON u.job_id=j.id WHERE j.meeting_id=? GROUP BY j.id ORDER BY j.id DESC""",(mid,)).fetchall()
+    busy=m["status"] in BUSY; locked=m["status"]=="submitted"; editable=not busy and not locked
+    body='<a class="muted" href="/">← 会議一覧</a>'
+    detail=f'<div class="meta">{e(m["committee"] or "その他")}　{e(m["date"])}　{e(m["start"])}–{e(m["end"])}</div>'
+    if m["error"]:
+        detail+=f'<p class="alert">{e(m["error"])}</p>'
+    if busy:
+        detail+=f'<p class="progress">{e(m["progress"])}　自動更新中</p>'
+    if editable:
+        detail+='<details><summary>出席者・自由メモを編集</summary>'+post(u,url+"/meta",area("出席者","attendees",m["attendees"],3)+area("オブザーバー","observers",m["observers"],2)+area("自由メモ","notes",m["notes"],5)+button("保存","secondary"))+'</details>'
+    else:
+        detail+=f'<p>出席者: {e(m["attendees"])}</p><p>オブザーバー: {e(m["observers"])}</p>'
+    body+=panel(e(m["title"])+" "+badge(m["status"]),detail)
+    audio=""
+    if m["audio"]:
+        audio+=f'<p>音声登録済み　{m["duration"]/60:.1f} 分（計測済みの場合）</p><audio controls preload="none" src="{url}/audio"></audio>'
+    elif editable and not m["transcript"]:
+        audio+=post(u,url+"/audio",'<label>音声ファイル（1会議1ファイル）<input name="audio" type="file" accept="audio/*,.mp4,.m4a" required></label>'+button("音声を登録","secondary"),True)
+    if m["transcript"]:
+        audio+=f'<details><summary>文字起こし原文</summary><a href="{url}/transcript">原文をダウンロード</a><pre>{e(m["transcript"])}</pre></details>'
+    if editable and not m["audio"] and not m["transcript"] and not v:
+        audio+='<details><summary>文字起こし済みの場合（音声なしの試験）</summary>'+post(u,url+"/transcript",area("文字起こし","transcript",rows=8)+button("原文を登録","secondary"))+'</details>'
+    if editable and not v and (m["audio"] or m["transcript"]):
+        audio+=post(u,url+"/run",CONSENT+button("AI議事録作成を開始"))
+    body+=panel("録音・文字起こし",audio)
+    if v:
+        heading=f'議事録 v{v["number"]} <span class="exports"><a href="/version/{v["id"]}/md">Markdown</a> · <a href="/version/{v["id"]}/docx">Word</a></span>'
+        if not editable:
+            editor=f'<pre>{e(v["content"])}</pre>'
+            if locked and u["role"]=="admin":
+                editor+=post(u,url+"/reopen",field("訂正版の作成理由","reason",required=True)+button("訂正版の作成を開始","secondary"))
+        else:
+            questions=json.loads(v["questions"])
+            editor=f'<input type="hidden" name="version" value="{v["id"]}">'+area("議事録（直接編集可能）","content",v["content"],20)
+            editor+=f'<h2>Grill-me <span class="count">{len(questions)}件</span></h2><p class="muted">重要度の高い順に最大10問を表示。回答はAI改訂に反映できます。</p>'
+            def question(q,i):
+                return f'<div class="question"><span class="priority p{q["priority"]}">{"高" if q["priority"]==1 else "中" if q["priority"]==2 else "低"}</span> <strong>{i+1}. {e(q["question"])}</strong><p class="muted">{e(q["reason"])}</p><small>{e(q["evidence"])}</small>{area("回答（未回答でも可）",f"q{i}",q.get("answer",""),2)}</div>'
+            editor+=''.join(question(q,i) for i,q in enumerate(questions[:10]))
+            if len(questions)>10:
+                editor+=f'<details><summary>残り{len(questions)-10}件</summary>'+''.join(question(q,i) for i,q in enumerate(questions[10:],10))+'</details>'
+            editor+=area("追加情報・自由指示（AI改訂に利用）","notes",m["notes"],5)+CONSENT
+            editor+='<div class="actions"><button class="secondary" name="action" value="save">修正版を保存</button><button class="primary" name="action" value="revise">AIで改訂する</button></div><hr><label class="check"><input name="confirm" type="checkbox" value="yes">内容を確認し、正式版として提出します</label><button class="submit" name="action" value="submit">正式版を確定・提出</button>'
+            editor=post(u,url+"/review",editor)
+        body+=panel(heading,editor)
+    elif editable:
+        body+='<details class="panel"><summary>AIを使わず手動で議事録を作成</summary>'+post(u,url+"/manual",area("議事録","content",rows=10)+button("初版を保存","secondary"))+'</details>'
+    body+=panel("バージョン履歴",table(["版","種類","作成者","出力"],[[f'v{x["number"]} {"· 正式" if x["official"] else ""}',e(x["source"]),e(x["author"]),f'<a href="/version/{x["id"]}/md">MD</a> · <a href="/version/{x["id"]}/docx">Word</a>'] for x in versions]))
+    body+=panel("処理履歴・推定API費用",table(["処理","状態","秒","入力/出力 token","USD"],[[e(x["kind"]),e(x["state"]),str(int((x["finished"] or time.time())-x["started"])) if x["started"] else "—",f'{x["inp"]:,} / {x["oup"]:,}',f'{x["usd"]:.4f}'] for x in jobs])+'<p class="muted">成功リクエストの推定額。失敗課金・外部リソースの費用を除きます。</p>')
+    return page("会議詳細",body,u,busy)
+
+@app.post("/meeting/{mid}/meta")
+async def meta(mid:int,req:Request):
+    u,f=await form(req)
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE"); ensure_edit(get_meeting(c,mid))
+        c.execute("UPDATE meetings SET attendees=?,observers=?,notes=?,updated=? WHERE id=?",(val(f,"attendees",10000),val(f,"observers",10000),val(f,"notes",30000),time.time(),mid))
+        add_audit(c,u["username"],"meeting:edit",mid)
+    return redirect(f"/meeting/{mid}")
+
+@app.post("/meeting/{mid}/audio")
+async def audio_upload(mid:int,req:Request):
+    u,f=await form(req)
+    with db() as c:
+        m=get_meeting(c,mid); ensure_edit(m)
+        if m["audio"] or m["transcript"]:
+            raise HTTPException(409,"音声または原文は登録済みです。")
+    try:
+        relative=await save_upload(f.get("audio"),"audio",AUDIO_EXT,MAX_AUDIO)
+    finally:
+        await f.close()
+    try:
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid); ensure_edit(m)
+            if m["audio"] or m["transcript"]:
+                raise HTTPException(409,"音声または原文は登録済みです。")
+            c.execute("UPDATE meetings SET audio=?,updated=? WHERE id=?",(relative,time.time(),mid))
+            add_audit(c,u["username"],"audio:upload",mid)
+    except Exception:
+        (DATA/relative).unlink(missing_ok=True); raise
+    return redirect(f"/meeting/{mid}")
+
+@app.get("/meeting/{mid}/audio")
+def audio_file(mid:int,req:Request):
+    auth(req)
+    with db() as c:
+        m=get_meeting(c,mid)
+    path=DATA/m["audio"]
+    if not m["audio"] or not path.is_file():
+        raise HTTPException(404,"音声がありません。")
+    return FileResponse(path,filename="meeting"+path.suffix,content_disposition_type="inline",media_type={"mp3":"audio/mpeg","wav":"audio/wav","m4a":"audio/mp4","mp4":"video/mp4","flac":"audio/flac","ogg":"audio/ogg","webm":"audio/webm","mpga":"audio/mpeg","mpeg":"audio/mpeg"}.get(path.suffix[1:],"application/octet-stream"))
+
+@app.post("/meeting/{mid}/transcript")
+async def transcript_upload(mid:int,req:Request):
+    u,f=await form(req); t=val(f,"transcript",240000)
+    if not t:
+        raise HTTPException(400,"文字起こしを入力してください。")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid); ensure_edit(m)
+        if m["audio"] or m["transcript"]:
+            raise HTTPException(409,"原文は登録済みです。")
+        c.execute("UPDATE meetings SET transcript=?,updated=? WHERE id=?",(t,time.time(),mid))
+        add_audit(c,u["username"],"transcript:manual",mid)
+    return redirect(f"/meeting/{mid}")
+
+@app.get("/meeting/{mid}/transcript")
+def transcript_download(mid:int,req:Request):
+    auth(req)
+    with db() as c:
+        m=get_meeting(c,mid)
+    return Response(m["transcript"],media_type="text/plain; charset=utf-8",headers={"Content-Disposition":'attachment; filename="transcript.txt"'})
+
+@app.post("/meeting/{mid}/run")
+async def run(mid:int,req:Request):
+    u,f=await form(req)
+    if val(f,"consent")!="yes":
+        raise HTTPException(400,"外部AIへの送信確認が必要です。")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE"); get_meeting(c,mid)
+        if current_version(c,mid):
+            raise HTTPException(409,"既存の議事録からAI改訂を開始してください。")
+        queue(c,mid,"initial",u["username"])
+    return redirect(f"/meeting/{mid}")
+
+@app.post("/meeting/{mid}/manual")
+async def manual(mid:int,req:Request):
+    u,f=await form(req); content=val(f,"content",150000)
+    if not content:
+        raise HTTPException(400,"議事録を入力してください。")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE"); ensure_edit(get_meeting(c,mid))
+        if current_version(c,mid):
+            raise HTTPException(409,"既に議事録があります。")
+        save_version(c,mid,content,[],"手動作成",u["username"])
+        c.execute("UPDATE meetings SET status='review',updated=? WHERE id=?",(time.time(),mid))
+        add_audit(c,u["username"],"version:manual",mid)
+    return redirect(f"/meeting/{mid}")
+
+@app.post("/meeting/{mid}/review")
+async def review(mid:int,req:Request):
+    u,f=await form(req); action=val(f,"action")
+    content,notes=val(f,"content",150000),val(f,"notes",30000)
+    if not content or action not in ("save","revise","submit"):
+        raise HTTPException(400,"入力と操作を確認してください。")
+    if action=="revise" and val(f,"consent")!="yes":
+        raise HTTPException(400,"外部AI送信の確認が必要です。")
+    if action=="submit" and val(f,"confirm")!="yes":
+        raise HTTPException(400,"正式版提出の確認が必要です。")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE"); ensure_edit(get_meeting(c,mid)); v=current_version(c,mid)
+        if not v or str(v["id"])!=val(f,"version"):
+            raise HTTPException(409,"版が更新されました。再読み込みしてください。")
+        questions=json.loads(v["questions"])
+        for i,q in enumerate(questions):
+            q["answer"]=val(f,f"q{i}",4000)
+        c.execute("UPDATE meetings SET notes=?,updated=? WHERE id=?",(notes,time.time(),mid))
+        if action=="submit":
+            save_version(c,mid,content,questions,"正式提出",u["username"],official=1)
+            c.execute("UPDATE meetings SET status='submitted',updated=? WHERE id=?",(time.time(),mid))
+            add_audit(c,u["username"],"version:submit",mid)
+        else:
+            save_version(c,mid,content,questions,"手動修正",u["username"])
+            c.execute("UPDATE meetings SET status='review',updated=? WHERE id=?",(time.time(),mid))
+            add_audit(c,u["username"],"version:save",mid)
+            if action=="revise":
+                queue(c,mid,"revise",u["username"],notes,questions)
+    return redirect(f"/meeting/{mid}")
+
+@app.post("/meeting/{mid}/reopen")
+async def reopen(mid:int,req:Request):
+    u,f=await form(req,True); reason=val(f,"reason",1000)
+    if not reason:
+        raise HTTPException(400,"訂正理由を入力してください。")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE"); m=get_meeting(c,mid); v=current_version(c,mid)
+        if m["status"]!="submitted" or not v["official"]:
+            raise HTTPException(409,"正式版ではありません。")
+        save_version(c,mid,v["content"],json.loads(v["questions"]),"訂正版開始",u["username"])
+        c.execute("UPDATE meetings SET status='review',updated=? WHERE id=?",(time.time(),mid))
+        add_audit(c,u["username"],"reopen:"+reason,mid)
+    return redirect(f"/meeting/{mid}")
+
+@app.get("/version/{vid}/{fmt}")
+def version_download(vid:int,fmt:str,req:Request):
+    auth(req)
+    with db() as c:
+        v=c.execute("SELECT * FROM versions WHERE id=?",(vid,)).fetchone()
+        if not v:
+            raise HTTPException(404,"版が見つかりません。")
+        m=get_meeting(c,v["meeting_id"])
+    name=f'HOA-minutes-{m["date"]}-meeting{m["id"]}-v{v["number"]}'
+    if fmt=="md":
+        return Response(v["content"],media_type="text/markdown; charset=utf-8",headers={"Content-Disposition":f'attachment; filename="{name}.md"'})
+    if fmt=="docx":
+        from docx import Document
+        d=Document(); d.add_heading(m["title"],0)
+        d.add_paragraph(f'{m["date"]} | v{v["number"]} | {"正式版" if v["official"] else "草案"}')
+        for line in v["content"].splitlines():
+            if line.startswith("#"):
+                d.add_heading(line.lstrip("# ").strip(),min(4,max(1,len(line)-len(line.lstrip("#")))))
+            elif line.startswith(("- ","* ")):
+                d.add_paragraph(line[2:],style="List Bullet")
+            elif line.strip():
+                d.add_paragraph(line)
+        buf=io.BytesIO(); d.save(buf)
+        return Response(buf.getvalue(),media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",headers={"Content-Disposition":f'attachment; filename="{name}.docx"'})
+    raise HTTPException(404,"対応していない形式です。")
+
+@app.get("/masters")
+def masters(req:Request):
+    u=auth(req)
+    with db() as c:
+        groups=c.execute("SELECT * FROM committees ORDER BY name").fetchall()
+        members=c.execute("SELECT m.*,c.name AS committee FROM members m JOIN committees c ON c.id=m.committee_id ORDER BY c.name,m.name").fetchall()
+    body=panel("委員会・会議体",'<div class="chips">'+''.join(f'<span>{e(g["name"])}</span>' for g in groups)+'</div>'+post(u,"/masters/committee",field("委員会名","name",required=True)+button("追加","secondary")))
+    opts=''.join(f'<option value="{g["id"]}">{e(g["name"])}</option>' for g in groups)
+    body+=panel("委員名簿",post(u,"/masters/member",f'<label>委員会<select name="committee">{opts}</select></label><div class="three">'+field("氏名","name",required=True)+field("役職","role")+field("棟・部屋番号（任意）","unit")+'</div>'+button("委員を追加","secondary"))+table(["氏名","委員会","役職","部屋"],[[e(m[k]) for k in ("name","committee","role","unit")] for m in members]))
+    return page("委員会・名簿",body,u)
+
+@app.post("/masters/{kind}")
+async def master_add(kind:str,req:Request):
+    u,f=await form(req); name=val(f,"name",100)
+    if not name:
+        raise HTTPException(400,"名前を入力してください。")
+    with db() as c:
+        if kind=="committee":
+            c.execute("INSERT INTO committees(name) VALUES(?)",(name,))
+        elif kind=="member":
+            c.execute("INSERT INTO members(committee_id,name,unit,role) VALUES(?,?,?,?)",(int(val(f,"committee")),name,val(f,"unit",50),val(f,"role",100)))
+        else:
+            raise HTTPException(404,"不明なマスターです。")
+        add_audit(c,u["username"],"master:"+kind)
+    return redirect("/masters")
+
+@app.get("/knowledge")
+def knowledge(req:Request):
+    u=auth(req)
+    with db() as c:
+        words=c.execute("SELECT * FROM dictionary ORDER BY term").fetchall()
+        docs=c.execute("SELECT id,title,kind,filename,LENGTH(content) AS chars FROM documents ORDER BY id DESC").fetchall()
+    body=panel("規約・細則・参考資料",'<p class="muted">PDF・DOCX・TXT・Markdown。画像のみのPDFは未対応。</p>'+post(u,"/knowledge/document",field("資料名","title",required=True)+'<label>種類<select name="kind"><option>管理規約</option><option>細則</option><option>過去議事録</option><option>その他参考資料</option></select></label><label>ファイル<input type="file" name="file" accept=".pdf,.docx,.txt,.md" required></label>'+button("資料を登録","secondary"),True)+table(["資料名","種類","抽出文字数"],[[f'<a href="/knowledge/document/{d["id"]}">{e(d["title"])}</a>',e(d["kind"]),f'{d["chars"]:,}'] for d in docs]))
+    body+=panel("用語辞書",'<p class="muted">同じ用語を登録すると読み・分類・備考を更新します。</p>'+post(u,"/knowledge/dictionary",'<div class="three">'+field("登録用語","term",required=True)+field("読み方","reading")+field("分類","category")+'</div>'+field("備考・誤変換候補","note")+button("用語を登録・更新","secondary"))+table(["用語","読み方","分類","備考",""],[[e(w[k]) for k in ("term","reading","category","note")]+[post(u,f'/knowledge/dictionary/{w["id"]}/delete',button("削除","textbutton"))] for w in words]))
+    return page("規約・資料・辞書",body,u)
+
+@app.post("/knowledge/dictionary")
+async def dictionary(req:Request):
+    u,f=await form(req); term=val(f,"term",100)
+    if not term:
+        raise HTTPException(400,"用語を入力してください。")
+    with db() as c:
+        c.execute("INSERT INTO dictionary(term,reading,category,note) VALUES(?,?,?,?) ON CONFLICT(term) DO UPDATE SET reading=excluded.reading,category=excluded.category,note=excluded.note",(term,val(f,"reading",100),val(f,"category",100),val(f,"note",500)))
+        add_audit(c,u["username"],"dictionary:upsert")
+    return redirect("/knowledge")
+
+@app.post("/knowledge/dictionary/{wid}/delete")
+async def dictionary_delete(wid:int,req:Request):
+    u,f=await form(req)
+    with db() as c:
+        c.execute("DELETE FROM dictionary WHERE id=?",(wid,))
+        add_audit(c,u["username"],"dictionary:delete")
+    return redirect("/knowledge")
+
+@app.post("/knowledge/document")
+async def document(req:Request):
+    u,f=await form(req); title=val(f,"title",200); kind=val(f,"kind",100); upload=f.get("file")
+    if not title:
+        raise HTTPException(400,"資料名を入力してください。")
+    try:
+        relative=await save_upload(upload,"documents",{".pdf",".docx",".txt",".md"},20*1024**2)
+        original=Path(upload.filename).name[:200]
+    finally:
+        await f.close()
+    try:
+        content=extract_document(DATA/relative)
+        if not content.strip():
+            raise HTTPException(400,"文字を抽出できませんでした。OCR済みの文書を使用してください。")
+        with db() as c:
+            c.execute("INSERT INTO documents(title,kind,filename,path,content,created) VALUES(?,?,?,?,?,?)",(title,kind,original,relative,content,time.time()))
+            add_audit(c,u["username"],"document:upload")
+    except HTTPException:
+        (DATA/relative).unlink(missing_ok=True); raise
+    except Exception:
+        (DATA/relative).unlink(missing_ok=True)
+        raise HTTPException(400,"文書を解析できませんでした。形式と内容を確認してください。")
+    return redirect("/knowledge")
+
+@app.get("/knowledge/document/{did}")
+def document_file(did:int,req:Request):
+    auth(req)
+    with db() as c:
+        d=c.execute("SELECT * FROM documents WHERE id=?",(did,)).fetchone()
+    if not d:
+        raise HTTPException(404,"資料が見つかりません。")
+    return FileResponse(DATA/d["path"],filename=d["filename"])
+
+@app.get("/users")
+def users(req:Request):
+    u=auth(req,True)
+    with db() as c:
+        users=c.execute("SELECT username,role,active FROM users ORDER BY id").fetchall()
+    body=panel("ユーザー登録",post(u,"/users",field("ユーザー名","username",required=True)+field("初期パスワード（12文字以上）","password",typ="password",required=True)+'<label>権限<select name="role"><option value="editor">編集者</option><option value="admin">管理者</option></select></label>'+button("ユーザー追加")))
+    body+=panel("登録済みユーザー",table(["ユーザー","権限","状態"],[[e(x["username"]),e(x["role"]),"有効" if x["active"] else "停止"] for x in users]))
+    return page("ユーザー管理",body,u)
+
+@app.post("/users")
+async def user_add(req:Request):
+    u,f=await form(req,True); username=val(f,"username",100); password=val(f,"password",300); role=val(f,"role")
+    if not username or len(password)<12 or role not in ("admin","editor"):
+        raise HTTPException(400,"ユーザー名、権限、12文字以上のパスワードを確認してください。")
+    with db() as c:
+        c.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",(username,hash_password(password),role))
+        add_audit(c,u["username"],"user:create")
+    return redirect("/users")
