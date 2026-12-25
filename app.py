@@ -16,6 +16,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import UploadFile
+from dictionary_engine import (save_active, learn_member, learn_explicit, confirm_from_official,
+                               export_csv, parse_csv, remove_active, clean_term)
 from core import (DATA, MAX_AUDIO, STATES, BUSY, bootstrap, db, digest, check_password,
                   hash_password, add_audit, current_version, save_version, queue, extract_document)
 
@@ -24,7 +26,7 @@ async def lifespan(app):
     bootstrap()
     yield
 
-app = FastAPI(title="HOA-minutes", version="0.1.0", lifespan=lifespan,
+app = FastAPI(title="HOA-minutes", version="0.2.0", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 ORG=os.getenv("HOA_ORGANIZATION","HOA-minutes")
@@ -118,7 +120,7 @@ def page(title,body,user=None,refresh=False):
     brand='<a class="brand" href="/">HOA<span>–minutes</span></a>'
     shell=(f'<aside>{brand}<div class="org">{e(ORG)}</div><nav>{nav}</nav>'
            f'<div class="sidebottom"><span>{e(user["username"])}</span>{post(user,"/logout",button("ログアウト","textbutton"))}</div></aside>'
-           f'<main><header><h1>{e(title)}</h1><span class="version">v0.1.0 · MVP</span></header>{body}</main>') if user else f'<main class="login">{brand}<h1>{e(title)}</h1>{body}</main>'
+           f'<main><header><h1>{e(title)}</h1><span class="version">v0.2.0 · MVP</span></header>{body}</main>') if user else f'<main class="login">{brand}<h1>{e(title)}</h1>{body}</main>'
     return HTMLResponse(f'''<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{e(title)} | HOA-minutes</title><link rel="stylesheet" href="/static/style.css">{"<meta http-equiv='refresh' content='6'>" if refresh else ""}</head><body>{shell}</body></html>''')
 
@@ -285,7 +287,7 @@ def meeting_view(mid:int,req:Request):
     if busy:
         detail+=f'<p class="progress">{e(m["progress"])}　自動更新中</p>'
     if editable:
-        detail+='<details><summary>出席者・自由メモを編集</summary>'+post(u,url+"/meta",area("出席者","attendees",m["attendees"],3)+area("オブザーバー","observers",m["observers"],2)+area("自由メモ","notes",m["notes"],5)+button("保存","secondary"))+'</details>'
+        detail+='<details><summary>出席者・自由メモを編集</summary>'+post(u,url+"/meta",area("出席者","attendees",m["attendees"],3)+area("オブザーバー","observers",m["observers"],2)+area("自由メモ","notes",m["notes"],5)+area("辞書へ追加（1行1語、または 誤表記 → 正式表記）","learn_terms",rows=3)+button("保存","secondary"))+'</details>'
     else:
         detail+=f'<p>出席者: {e(m["attendees"])}</p><p>オブザーバー: {e(m["observers"])}</p>'
     body+=panel(e(m["title"])+" "+badge(m["status"]),detail)
@@ -316,7 +318,7 @@ def meeting_view(mid:int,req:Request):
             editor+=''.join(question(q,i) for i,q in enumerate(questions[:10]))
             if len(questions)>10:
                 editor+=f'<details><summary>残り{len(questions)-10}件</summary>'+''.join(question(q,i) for i,q in enumerate(questions[10:],10))+'</details>'
-            editor+=area("追加情報・自由指示（AI改訂に利用）","notes",m["notes"],5)+CONSENT
+            editor+=area("追加情報・自由指示（AI改訂に利用）","notes",m["notes"],5)+area("確実な用語・訂正を辞書へ追加（1行1語、または 誤表記 → 正式表記）","learn_terms",rows=3)+CONSENT
             editor+='<div class="actions"><button class="secondary" name="action" value="save">修正版を保存</button><button class="primary" name="action" value="revise">AIで改訂する</button></div><hr><label class="check"><input name="confirm" type="checkbox" value="yes">内容を確認し、正式版として提出します</label><button class="submit" name="action" value="submit">正式版を確定・提出</button>'
             editor=post(u,url+"/review",editor)
         body+=panel(heading,editor)
@@ -332,6 +334,7 @@ async def meta(mid:int,req:Request):
     with db() as c:
         c.execute("BEGIN IMMEDIATE"); ensure_edit(get_meeting(c,mid))
         c.execute("UPDATE meetings SET attendees=?,observers=?,notes=?,updated=? WHERE id=?",(val(f,"attendees",10000),val(f,"observers",10000),val(f,"notes",30000),time.time(),mid))
+        learn_explicit(c,val(f,"learn_terms",15000))
         add_audit(c,u["username"],"meeting:edit",mid)
     return redirect(f"/meeting/{mid}")
 
@@ -428,12 +431,14 @@ async def review(mid:int,req:Request):
         if not v or str(v["id"])!=val(f,"version"):
             raise HTTPException(409,"版が更新されました。再読み込みしてください。")
         questions=json.loads(v["questions"])
+        learn_explicit(c,val(f,"learn_terms",15000))
         for i,q in enumerate(questions):
             q["answer"]=val(f,f"q{i}",4000)
         c.execute("UPDATE meetings SET notes=?,updated=? WHERE id=?",(notes,time.time(),mid))
         if action=="submit":
             save_version(c,mid,content,questions,"正式提出",u["username"],official=1)
             c.execute("UPDATE meetings SET status='submitted',updated=? WHERE id=?",(time.time(),mid))
+            confirm_from_official(c,mid,content)
             add_audit(c,u["username"],"version:submit",mid)
         else:
             save_version(c,mid,content,questions,"手動修正",u["username"])
@@ -503,7 +508,8 @@ async def master_add(kind:str,req:Request):
         if kind=="committee":
             c.execute("INSERT INTO committees(name) VALUES(?)",(name,))
         elif kind=="member":
-            c.execute("INSERT INTO members(committee_id,name,unit,role) VALUES(?,?,?,?)",(int(val(f,"committee")),name,val(f,"unit",50),val(f,"role",100)))
+            member=c.execute("INSERT INTO members(committee_id,name,unit,role) VALUES(?,?,?,?)",(int(val(f,"committee")),name,val(f,"unit",50),val(f,"role",100))).lastrowid
+            learn_member(c,name,member)
         else:
             raise HTTPException(404,"不明なマスターです。")
         add_audit(c,u["username"],"master:"+kind)
@@ -513,28 +519,141 @@ async def master_add(kind:str,req:Request):
 def knowledge(req:Request):
     u=auth(req)
     with db() as c:
-        words=c.execute("SELECT * FROM dictionary ORDER BY term").fetchall()
+        words=c.execute("""SELECT d.*,COALESCE(o.source,'手動') AS origin FROM dictionary d
+                       LEFT JOIN dictionary_origins o ON d.term=o.term ORDER BY d.term""").fetchall()
         docs=c.execute("SELECT id,title,kind,filename,LENGTH(content) AS chars FROM documents ORDER BY id DESC").fetchall()
+        candidates=c.execute("""SELECT k.*,COUNT(DISTINCT e.meeting_id) AS meetings,
+                          COUNT(DISTINCT CASE WHEN e.confirmed=1 THEN e.meeting_id END) AS confirmed
+                          FROM dictionary_candidates k LEFT JOIN dictionary_evidence e ON k.id=e.candidate_id
+                          WHERE k.state='pending' GROUP BY k.id ORDER BY confirmed DESC,meetings DESC,k.id DESC""").fetchall()
+    q=req.query_params.get("q","").strip()[:100]
+    if q:
+        words=[w for w in words if q.lower() in " ".join(w[k] for k in ("term","reading","category","note")).lower()]
     body=panel("規約・細則・参考資料",'<p class="muted">PDF・DOCX・TXT・Markdown。画像のみのPDFは未対応。</p>'+post(u,"/knowledge/document",field("資料名","title",required=True)+'<label>種類<select name="kind"><option>管理規約</option><option>細則</option><option>過去議事録</option><option>その他参考資料</option></select></label><label>ファイル<input type="file" name="file" accept=".pdf,.docx,.txt,.md" required></label>'+button("資料を登録","secondary"),True)+table(["資料名","種類","抽出文字数"],[[f'<a href="/knowledge/document/{d["id"]}">{e(d["title"])}</a>',e(d["kind"]),f'{d["chars"]:,}'] for d in docs]))
-    body+=panel("用語辞書",'<p class="muted">同じ用語を登録すると読み・分類・備考を更新します。</p>'+post(u,"/knowledge/dictionary",'<div class="three">'+field("登録用語","term",required=True)+field("読み方","reading")+field("分類","category")+'</div>'+field("備考・誤変換候補","note")+button("用語を登録・更新","secondary"))+table(["用語","読み方","分類","備考",""],[[e(w[k]) for k in ("term","reading","category","note")]+[post(u,f'/knowledge/dictionary/{w["id"]}/delete',button("削除","textbutton"))] for w in words]))
+    add=post(u,"/knowledge/dictionary",'<div class="three">'+field("登録用語","term",required=True)+field("読み方","reading")+field("分類","category")+'</div>'+field("備考・誤変換候補","note")+button("用語を登録・更新","secondary"))
+    io_forms='<a class="secondary" href="/knowledge/dictionary.csv">辞書CSVダウンロード</a>'+post(u,"/knowledge/dictionary/import",'<label>CSV一括アップロード（UTF-8）<input type="file" name="file" accept=".csv,text/csv" required></label><p class="muted">同じ用語は上書き、新規用語は追記します。先にCSVをダウンロードしてバックアップできます。</p><label class="check"><input type="checkbox" name="confirm" value="yes">内容を確認し、辞書を一括更新します。</label>'+button("CSVを取り込む","secondary"),True)
+    search=f'<form method="get" action="/knowledge" class="stack">{field("用語検索","q",q)}{button("検索","secondary")}</form>'
+    rows=[[e(w[k]) for k in ("term","reading","category","note","origin")]+[f'<a href="/knowledge/dictionary/{w["id"]}/edit">編集</a> · '+post(u,f'/knowledge/dictionary/{w["id"]}/delete',button("削除","textbutton"))] for w in words]
+    body+=panel(f'用語辞書 <span class="count">{len(words)}件</span>','<p class="muted">名簿・明示的な訂正・正式議事録から成長する辞書。AIだけの推測は候補に保留します。</p>'+add+'<details><summary>CSVインポート・エクスポート</summary>'+io_forms+'</details>'+search+table(["用語","読み方","分類","備考","登録元","操作"],rows))
+    cards=""
+    for k in candidates:
+        cards+=f'<div class="question"><strong>{e(k["term"])}</strong><p class="muted">登場会議 {k["meetings"]}件 · 人間が確定した議事録 {k["confirmed"]}件</p><p>{e(k["note"])}</p><a href="/knowledge/candidate/{k["id"]}">根拠・編集・承認</a></div>'
+    body+=panel(f'AI学習候補 <span class="count">{len(candidates)}件</span>','<p class="muted">2つの異なる正式議事録に根拠がある候補は正式表記だけ自動登録されます。読み・意味は承認時に確認できます。</p>'+(cards or '<p>未確認の候補はありません。</p>'))
     return page("規約・資料・辞書",body,u)
 
 @app.post("/knowledge/dictionary")
 async def dictionary(req:Request):
-    u,f=await form(req); term=val(f,"term",100)
-    if not term:
-        raise HTTPException(400,"用語を入力してください。")
+    u,f=await form(req)
     with db() as c:
-        c.execute("INSERT INTO dictionary(term,reading,category,note) VALUES(?,?,?,?) ON CONFLICT(term) DO UPDATE SET reading=excluded.reading,category=excluded.category,note=excluded.note",(term,val(f,"reading",100),val(f,"category",100),val(f,"note",500)))
+        c.execute("BEGIN IMMEDIATE")
+        save_active(c,val(f,"term",100),val(f,"reading",100),val(f,"category",100),val(f,"note",500))
         add_audit(c,u["username"],"dictionary:upsert")
+    return redirect("/knowledge")
+
+@app.get("/knowledge/dictionary.csv")
+def dictionary_csv(req:Request):
+    auth(req)
+    with db() as c:
+        rows=c.execute("SELECT term,reading,category,note FROM dictionary ORDER BY term").fetchall()
+    return Response(export_csv(rows),media_type="text/csv; charset=utf-8",headers={"Content-Disposition":'attachment; filename="hoa-dictionary.csv"'})
+
+@app.post("/knowledge/dictionary/import")
+async def dictionary_import(req:Request):
+    u,f=await form(req)
+    try:
+        if val(f,"confirm")!="yes":
+            raise HTTPException(400,"一括更新の確認が必要です。")
+        upload=f.get("file")
+        if not isinstance(upload,UploadFile) or not upload.filename.lower().endswith(".csv"):
+            raise HTTPException(400,"CSVファイルを選択してください。")
+        raw=await upload.read(4*1024**2+1)
+        if len(raw)>4*1024**2:
+            raise HTTPException(413,"CSVは4MBまでです。")
+        rows=parse_csv(raw)
+    finally:
+        await f.close()
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        for row in rows:
+            save_active(c,*row,source="CSV")
+        add_audit(c,u["username"],"dictionary:import:"+str(len(rows)))
+    return redirect("/knowledge")
+
+@app.get("/knowledge/dictionary/{wid}/edit")
+def dictionary_edit(wid:int,req:Request):
+    u=auth(req)
+    with db() as c:
+        w=c.execute("SELECT * FROM dictionary WHERE id=?",(wid,)).fetchone()
+    if not w:
+        raise HTTPException(404,"用語が見つかりません。")
+    body=field("用語","term",w["term"],required=True)+field("読み方","reading",w["reading"])+field("分類","category",w["category"])+field("備考","note",w["note"])+button("変更を保存")
+    return page("辞書を編集",panel("登録内容",post(u,f"/knowledge/dictionary/{wid}/edit",body)),u)
+
+@app.post("/knowledge/dictionary/{wid}/edit")
+async def dictionary_edit_save(wid:int,req:Request):
+    u,f=await form(req)
+    term=clean_term(val(f,"term",100))
+    if not term:
+        raise HTTPException(400,"有効な用語を入力してください。")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        old=c.execute("SELECT * FROM dictionary WHERE id=?",(wid,)).fetchone()
+        if not old:
+            raise HTTPException(404,"用語が見つかりません。")
+        if term!=old["term"]:
+            if c.execute("SELECT 1 FROM dictionary WHERE term=?",(term,)).fetchone():
+                raise HTTPException(409,"同じ用語が既に登録されています。")
+            remove_active(c,old["term"])
+        save_active(c,term,val(f,"reading",100),val(f,"category",100),val(f,"note",500),source="手動編集")
+        add_audit(c,u["username"],"dictionary:edit")
     return redirect("/knowledge")
 
 @app.post("/knowledge/dictionary/{wid}/delete")
 async def dictionary_delete(wid:int,req:Request):
     u,f=await form(req)
     with db() as c:
-        c.execute("DELETE FROM dictionary WHERE id=?",(wid,))
+        c.execute("BEGIN IMMEDIATE")
+        row=c.execute("SELECT term FROM dictionary WHERE id=?",(wid,)).fetchone()
+        if row:
+            remove_active(c,row["term"])
         add_audit(c,u["username"],"dictionary:delete")
+    return redirect("/knowledge")
+
+@app.get("/knowledge/candidate/{kid}")
+def candidate_view(kid:int,req:Request):
+    u=auth(req)
+    with db() as c:
+        k=c.execute("SELECT * FROM dictionary_candidates WHERE id=?",(kid,)).fetchone()
+        evidence=c.execute("""SELECT e.*,m.title FROM dictionary_evidence e JOIN meetings m ON m.id=e.meeting_id
+                              WHERE candidate_id=? ORDER BY e.created DESC""",(kid,)).fetchall()
+    if not k or k["state"]!="pending":
+        raise HTTPException(404,"未承認の候補が見つかりません。")
+    evidence_rows=[[f'<a href="/meeting/{r["meeting_id"]}">{e(r["title"])}</a>',e(r["source"]),e(r["evidence"]),"確認済" if r["confirmed"] else "未確認"] for r in evidence]
+    inputs=field("正式表記","term",k["term"],required=True)+field("読み方（確認できた場合のみ）","reading",k["reading"])+field("分類","category",k["category"])+field("備考（確認済み情報）","note",k["note"])+button("候補を承認・登録")
+    body=panel("根拠",table(["会議","入力元","引用","確定状態"],evidence_rows))+panel("候補を確認",post(u,f"/knowledge/candidate/{kid}/approve",inputs)+post(u,f"/knowledge/candidate/{kid}/reject",button("候補を却下","secondary")))
+    return page("辞書学習候補",body,u)
+
+@app.post("/knowledge/candidate/{kid}/{action}")
+async def candidate_action(kid:int,action:str,req:Request):
+    u,f=await form(req)
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        k=c.execute("SELECT * FROM dictionary_candidates WHERE id=?",(kid,)).fetchone()
+        if not k or k["state"]!="pending":
+            raise HTTPException(409,"候補の状態が更新されています。")
+        if action=="reject":
+            c.execute("UPDATE dictionary_candidates SET state='rejected' WHERE id=?",(kid,))
+        elif action=="approve":
+            term=clean_term(val(f,"term",100))
+            if not term:
+                raise HTTPException(400,"有効な用語を入力してください。")
+            if c.execute("SELECT 1 FROM dictionary WHERE term=?",(term,)).fetchone():
+                raise HTTPException(409,"辞書に既に登録されているため、既存用語を直接修正してください。")
+            save_active(c,term,val(f,"reading",100),val(f,"category",100),val(f,"note",500),source="AI候補を承認")
+            c.execute("UPDATE dictionary_candidates SET state=? WHERE id=?",("approved" if term==k["term"] else "rejected",kid))
+        else:
+            raise HTTPException(404,"不明な操作です。")
+        add_audit(c,u["username"],"dictionary:candidate:"+action)
     return redirect("/knowledge")
 
 @app.post("/knowledge/document")

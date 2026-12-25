@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import httpx
 from core import DATA, bootstrap, db, reference_context, safe_questions, save_version, add_audit
+from dictionary_engine import rank_dictionary, record_candidates
 
 AUDIO_MODEL = os.getenv("HOA_TRANSCRIBE_MODEL", "gpt-transcribe")
 TEXT_MODEL = os.getenv("HOA_MINUTES_MODEL", "gpt-6.1-terra")
@@ -34,7 +35,12 @@ Grill-me: 重要な順に、決議の成否、金額、氏名、期限、事実�
 回答済み事項は原則質問し直さない。質問に優先度1（高）～3（低）、理由、根拠の引用または
 時間範囲を付す。過剰に質問せず、議事録を改善する具体的な不明点だけを質問する。
 改訂時は人間の修正と回答を尊重し、根拠のない新情報を追加しない。
-元の文書・発言・メモの矛盾は勝手に解消せず質問する。"""
+元の文書・発言・メモの矛盾は勝手に解消せず質問する。
+辞書候補 dictionary_candidates: 既存辞書にない団地固有の名称・氏名・略語・専門語だけを最大30件。
+一般的な語、個人の部屋番号、連絡先、金額、機密値は候補にしない。候補は実際の入力の中に
+その正式表記が文字通り存在する場合のみ。source は transcript, notes, attendees, human_edit のいずれか、
+evidence は該当入力からの正確な短い引用（termを含む）。推測した読み方は空欄にする。
+人間の修正箇所があれば優先し、根拠のない新語を作らない。"""
 SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
@@ -44,8 +50,15 @@ SCHEMA = {
             "properties": {"priority": {"type": "integer", "enum": [1, 2, 3]},
                            "question": {"type": "string"}, "reason": {"type": "string"},
                            "evidence": {"type": "string"}},
-            "required": ["priority", "question", "reason", "evidence"]}}
-    }, "required": ["minutes", "questions"]
+            "required": ["priority", "question", "reason", "evidence"]}},
+        "dictionary_candidates": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "properties": {"term":{"type":"string"},"reading":{"type":"string"},
+                           "category":{"type":"string"},"note":{"type":"string"},
+                           "source":{"type":"string","enum":["transcript","notes","attendees","human_edit"]},
+                           "evidence":{"type":"string"}},
+            "required":["term","reading","category","note","source","evidence"]}}
+    }, "required": ["minutes", "questions", "dictionary_candidates"]
 }
 
 
@@ -117,9 +130,11 @@ def transcribe(job, meeting, snapshot):
         c.execute("UPDATE meetings SET duration=? WHERE id=?", (duration, mid))
         existing = {r["idx"]: r for r in c.execute("SELECT * FROM segments WHERE meeting_id=?", (mid,))}
     chunks = math.ceil(duration / CHUNK_SECONDS)
-    terms = [d["term"] for d in snapshot["dictionary"] if d["term"]][:80]
+    terms = [d["term"] + (f"（{d['reading']}）" if d["reading"] else "")
+             for d in snapshot["dictionary"] if d["term"]][:80]
     context = ("日本語のマンション管理組合の会議。発言にない語は追加しない。"
-               "会議: " + meeting["title"][:100] + "。用語候補: " + "、".join(terms))[:1800]
+               "会議: " + meeting["title"][:100] + "。出席者: " + meeting["attendees"][:300] +
+               "。用語候補: " + "、".join(terms))[:1800]
     with tempfile.TemporaryDirectory(dir=DATA / "work") as temp:
         for i in range(chunks):
             if i in existing:
@@ -174,12 +189,15 @@ def generate(job, meeting, snapshot, transcript):
         enriched["notes"] = snapshot["notes"]
         reference = reference_context(c, enriched, snapshot["document_ids"], snapshot.get("official_ids", []))
         committee = c.execute("SELECT name FROM committees WHERE id=?", (meeting["committee_id"],)).fetchone()
+    sources={"transcript":transcript,"notes":snapshot["notes"],"attendees":meeting["attendees"],
+             "human_edit":snapshot.get("human_edits","")}
+    relevant=rank_dictionary(snapshot["dictionary"], " ".join(sources.values())+" "+meeting["title"], 500)
     payload = {
         "meeting": {k: meeting[k] for k in ("title", "date", "start", "end", "attendees", "observers")},
         "committee": committee["name"] if committee else "",
         "transcript": transcript,
         "user_notes": snapshot["notes"], "grill_answers": snapshot["answers"],
-        "dictionary": snapshot["dictionary"],
+        "dictionary": relevant, "human_edit":sources["human_edit"],
         "references": reference, "previous_draft": snapshot["base_content"]
     }
     input_text = json.dumps(payload, ensure_ascii=False)
@@ -208,7 +226,7 @@ def generate(job, meeting, snapshot, transcript):
     minutes = answer.get("minutes")
     if not isinstance(minutes, str) or not minutes.strip():
         raise RuntimeError("議事録が空です。")
-    return minutes, safe_questions(answer.get("questions"))
+    return minutes, safe_questions(answer.get("questions")), answer.get("dictionary_candidates", []), sources
 
 
 def claim():
@@ -229,11 +247,12 @@ def process(job):
             meeting = dict(c.execute("SELECT * FROM meetings WHERE id=?", (mid,)).fetchone())
         snapshot = json.loads(job["snapshot"])
         transcript = transcribe(job, meeting, snapshot) if meeting["audio"] or meeting["transcript"] else ""
-        minutes, questions = generate(job, meeting, snapshot, transcript)
+        minutes, questions, candidates, sources = generate(job, meeting, snapshot, transcript)
         with db() as c:
             c.execute("BEGIN IMMEDIATE")
             save_version(c, mid, minutes, questions, "AI生成" if job["kind"] == "initial" else "AI改訂",
                          snapshot["user"])
+            record_candidates(c, mid, candidates, sources)
             c.execute("UPDATE jobs SET state='done',finished=? WHERE id=?", (time.time(), job["id"]))
             c.execute("UPDATE meetings SET status='review',progress='確認・編集できます',error='',updated=? WHERE id=?",
                       (time.time(), mid))

@@ -1,6 +1,7 @@
 """Synthetic, network-free integration tests. No real HOA data and no external charges."""
 import os
 import json
+import sqlite3
 import re
 import tempfile
 import unittest
@@ -48,15 +49,16 @@ class MVP(unittest.TestCase):
             self.assertIn("架空会議",client.get(url).text)
             self.assertEqual(client.post(url+"/audio",data={"csrf":token},files={"audio":("not_audio.html",b"bad","text/html")}).status_code,400)
             submit(url+"/meta",{"attendees":"テスト委員","observers":"12-101","notes":"金額は未決定"})
-            submit(url+"/transcript",{"transcript":"委員：提案のみです。金額は次回確認します。"})
+            submit(url+"/transcript",{"transcript":"委員：試験固有語の提案のみです。金額は次回確認します。"})
             submit(url+"/run",{"consent":""},expected=400)
             submit(url+"/run",{"consent":"yes"})
             self.assertIn("処理待ち",client.get(url).text)
             job=worker.claim(); self.assertEqual(job["meeting_id"],mid)
             snapshot=json.loads(job["snapshot"])
-            self.assertEqual(snapshot["dictionary"][0]["term"],"テスト用語")
+            self.assertIn("テスト用語",{d["term"] for d in snapshot["dictionary"]})
+            self.assertIn("テスト委員",{d["term"] for d in snapshot["dictionary"]})
             self.assertTrue(snapshot["document_ids"])
-            fake_response={"status":"completed","usage":{"input_tokens":300,"output_tokens":100},"output":[{"content":[{"type":"output_text","text":json.dumps({"minutes":"# 議事録\n金額は次回確認。決議なし。","questions":[{"priority":1,"question":"決議は成立しましたか？","reason":"確認が必要","evidence":"提案のみ"}]},ensure_ascii=False)}]}]}
+            fake_response={"status":"completed","usage":{"input_tokens":300,"output_tokens":100},"output":[{"content":[{"type":"output_text","text":json.dumps({"minutes":"# 議事録\n金額は次回確認。決議なし。","questions":[{"priority":1,"question":"決議は成立しましたか？","reason":"確認が必要","evidence":"提案のみ"}],"dictionary_candidates":[{"term":"試験固有語","reading":"","category":"専門語","note":"","source":"transcript","evidence":"試験固有語"}]},ensure_ascii=False)}]}]}
             with patch.object(worker,"api_post",return_value=fake_response) as api:
                 worker.process(job)
                 self.assertEqual(api.call_args.args[0],"/responses")
@@ -66,6 +68,13 @@ class MVP(unittest.TestCase):
             view=client.get(url)
             self.assertIn("Grill-me",view.text)
             self.assertIn("決議は成立しましたか？",view.text)
+            knowledge=client.get("/knowledge")
+            self.assertIn("試験固有語",knowledge.text)
+            with core.db() as c:
+                candidate=c.execute("SELECT * FROM dictionary_candidates WHERE term='試験固有語'").fetchone()
+                self.assertEqual(candidate["state"],"pending")
+            self.assertIn("根拠",client.get(f'/knowledge/candidate/{candidate["id"]}').text)
+            submit(f'/knowledge/candidate/{candidate["id"]}/approve',{"term":"試験固有語","reading":"しけんこゆうご","category":"専門語","note":"確認済"})
             with core.db() as c:
                 v=core.current_version(c,mid); first=v["id"]
                 self.assertEqual(v["number"],1)
@@ -91,11 +100,49 @@ class MVP(unittest.TestCase):
             submit(url+"/reopen",{"reason":"追記"})
             with core.db() as c:
                 self.assertEqual(c.execute("SELECT official FROM versions WHERE id=?",(official["id"],)).fetchone()[0],1)
+            submit("/knowledge/dictionary/import",{"confirm":"yes"},{"file":("terms.csv","term,reading,category,note\nCSV試験,しーえすぶい,分類,備考\n".encode(),"text/csv")})
+            self.assertIn("CSV試験",client.get("/knowledge?q=CSV").text)
+            self.assertIn("CSV試験",client.get("/knowledge/dictionary.csv").content.decode("utf-8-sig"))
+            with core.db() as c:
+                wid=c.execute("SELECT id FROM dictionary WHERE term='CSV試験'").fetchone()[0]
+            self.assertEqual(client.get(f"/knowledge/dictionary/{wid}/edit").status_code,200)
+            submit(f"/knowledge/dictionary/{wid}/edit",{"term":"CSV修正","reading":"しーえすぶい","category":"分類","note":"更新"})
+            with core.db() as c:
+                row=c.execute("SELECT id FROM dictionary WHERE term='CSV修正'").fetchone()
+                self.assertIsNotNone(row)
+            submit(f'/knowledge/dictionary/{row["id"]}/delete')
+            self.assertNotIn("CSV修正",client.get("/knowledge/dictionary.csv").content.decode("utf-8-sig"))
             submit("/users",{"username":"editor","password":"editor-test-password","role":"editor"})
             submit("/logout")
             self.assertEqual(client.get(f'/version/{official["id"]}/md').status_code,303)
             self.assertEqual(client.post("/login",data={"username":"editor","password":"editor-test-password"}).status_code,303)
             self.assertEqual(client.get("/users").status_code,403)
+    def test_dictionary_engine(self):
+        from dictionary_engine import record_candidates,confirm_from_official,learn_explicit,remove_active,export_csv,parse_csv
+        c=sqlite3.connect(":memory:"); c.row_factory=sqlite3.Row
+        c.executescript(core.SCHEMA)
+        for mid in (1,2):
+            c.execute("INSERT INTO meetings(id,title,date,start,end,created,updated) VALUES(?,?,'2026-12-01','10:00','11:00',0,0)",(mid,"架空"))
+            candidate={"term":"共用施設","reading":"きょうようしせつ","category":"施設","note":"AI推測","source":"transcript","evidence":"共用施設を確認"}
+            fake={"term":"幻覚用語","source":"transcript","evidence":"幻覚用語"}
+            if mid==1:
+                record_candidates(c,mid,[candidate,fake],{"transcript":"共用施設を確認"})
+            confirm_from_official(c,mid,"共用施設を確認")
+            self.assertEqual(bool(c.execute("SELECT 1 FROM dictionary WHERE term='共用施設'").fetchone()),mid==2)
+        self.assertIsNone(c.execute("SELECT 1 FROM dictionary_candidates WHERE term='幻覚用語'").fetchone())
+        row=c.execute("SELECT * FROM dictionary WHERE term='共用施設'").fetchone()
+        self.assertEqual(row["reading"],"")
+        self.assertEqual(row["note"],"")
+        learn_explicit(c,"誤字→正式名称")
+        self.assertIn("誤字",c.execute("SELECT note FROM dictionary WHERE term='正式名称'").fetchone()[0])
+        remove_active(c,"共用施設")
+        record_candidates(c,2,[candidate],{"transcript":"共用施設を確認"})
+        self.assertEqual(c.execute("SELECT state FROM dictionary_candidates WHERE term='共用施設'").fetchone()[0],"rejected")
+        raw=export_csv([{"term":"=formula","reading":"","category":"test","note":"備考"}])
+        self.assertIn("'=formula",raw.decode("utf-8-sig"))
+        self.assertEqual(parse_csv(raw)[0][0],"=formula")
+        c.close()
+
     def test_question_order(self):
         q=core.safe_questions([{"priority":3,"question":"low"},{"priority":1,"question":"high"},{"priority":2,"question":"medium"}])
         self.assertEqual([x["priority"] for x in q],[1,2,3])

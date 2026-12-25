@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY core.py app.py worker.py ./
+COPY core.py app.py worker.py dictionary_engine.py ./
 COPY static ./static
 RUN mkdir -p /data && chown hoa:hoa /data
 USER hoa

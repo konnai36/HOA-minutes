@@ -8,6 +8,8 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+import difflib
+from dictionary_engine import rank_dictionary
 from pathlib import Path
 
 os.umask(0o077)
@@ -39,6 +41,17 @@ CREATE TABLE IF NOT EXISTS meetings (
 CREATE TABLE IF NOT EXISTS dictionary (
  id INTEGER PRIMARY KEY, term TEXT UNIQUE NOT NULL, reading TEXT NOT NULL DEFAULT '',
  category TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS dictionary_origins (
+ term TEXT PRIMARY KEY, source TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS dictionary_candidates (
+ id INTEGER PRIMARY KEY, term TEXT UNIQUE NOT NULL, reading TEXT NOT NULL DEFAULT '',
+ category TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created REAL NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','approved','rejected')) DEFAULT 'pending');
+CREATE TABLE IF NOT EXISTS dictionary_evidence (
+ candidate_id INTEGER NOT NULL REFERENCES dictionary_candidates(id),
+ meeting_id INTEGER NOT NULL REFERENCES meetings(id),
+ source TEXT NOT NULL, evidence TEXT NOT NULL, created REAL NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(candidate_id,meeting_id,source));
 CREATE TABLE IF NOT EXISTS documents (
  id INTEGER PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, filename TEXT NOT NULL,
  path TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL);
@@ -201,10 +214,16 @@ def queue(c, meeting_id, kind, user, notes="", answers=None):
     for q in answers or []:
         if q.get("answer", "").strip():
             history[q["question"]] = q
-    snapshot = {"user": user, "notes": notes or m["notes"], "answers": list(history.values()),
+    prior_ai = c.execute("SELECT content FROM versions WHERE meeting_id=? AND source LIKE 'AI%' ORDER BY number DESC LIMIT 1", (meeting_id,)).fetchone()
+    human_edits = ""
+    if v and prior_ai and v["content"] != prior_ai["content"]:
+        human_edits = "\n".join(line[2:] for line in difflib.ndiff(
+            prior_ai["content"].splitlines(), v["content"].splitlines()) if line.startswith("+ "))[:15000]
+    relevance=" ".join((m["title"], m["attendees"], notes or m["notes"], m["transcript"][:40000]))
+    snapshot = {"user": user, "notes": notes or m["notes"], "answers": list(history.values()), "human_edits": human_edits,
                 "base_version": v["number"] if v else None,
                 "base_content": v["content"] if v else "",
-                "dictionary": [dict(x) for x in c.execute("SELECT * FROM dictionary ORDER BY id LIMIT 500")],
+                "dictionary": rank_dictionary(c.execute("SELECT * FROM dictionary").fetchall(), relevance, 2000),
                 "document_ids": [x["id"] for x in c.execute("SELECT id FROM documents ORDER BY id")],
                 "official_ids": [x["id"] for x in c.execute("""SELECT MAX(v.id) AS id FROM versions v
                                     JOIN meetings m ON m.id=v.meeting_id
